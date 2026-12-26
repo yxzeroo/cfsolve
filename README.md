@@ -17,18 +17,19 @@ updated for Cloudflare's current build and sped up. There is a backup of this re
 
 ## Browser profiles
 
-cfsolve impersonates a specific browser, described by a profile file. Two are
+cfsolve impersonates a specific browser, described by a profile file. Three are
 included:
 
 | Profile | Browser | Status |
 | --- | --- | --- |
 | `profiles/chrome-159-windows.json` | Chrome 159 on Windows | Works with Cloudflare's build of December 26, 2026 (`17ee31ac63b7`). |
+| `profiles/chrome-159-macos.json` | Chrome 159 on macOS (Apple silicon) | Works with the same build. |
 | `profiles/safari-26-ios.json` | Safari on iPhone | Out of date: its answers predate this build, so loading it fails with `Error::Config`. It needs a new recording. |
 
 A profile holds the details of the device it was recorded on, such as its
 graphics card, fonts, and screen. Sites that use Cloudflare can see that
-everyone using the same file has the same device. The Chrome profile's graphics card,
-screen, processor count, and memory were changed to common ones after recording. The
+everyone using the same file has the same device. The Chrome profiles' graphics cards,
+screens, processor counts, and memory were changed to common ones after recording. The
 time zone is always the one of the computer cfsolve runs on.
 
 Each profile references recorded responses to the challenge's browser checks,
