@@ -1,5 +1,8 @@
 # cfsolve
 
+> The update from the archived cfsolve to this version was done entirely by Claude
+> Opus 5.6 (xhigh), with zero human work.
+
 cfsolve is a Rust library and command line tool that solves Cloudflare Turnstile
 widgets and challenge pages without a headless browser. It returns a Turnstile
 token for widgets or a `cf_clearance` cookie for challenge pages.
@@ -7,6 +10,9 @@ token for widgets or a `cf_clearance` cookie for challenge pages.
 Turnstile widgets can be solved using the page URL, the sitekey, and optionally the
 page's HTML (this should not be required in most cases). Challenge pages require a direct
 fetch or the HTML of the page.
+
+This is a fork of [chris124567/cfsolve](https://github.com/chris124567/cfsolve),
+updated for Cloudflare's current build and sped up.
 
 ## Browser profiles
 
@@ -20,7 +26,9 @@ included:
 
 A profile holds the details of the device it was recorded on, such as its
 graphics card, fonts, and screen. Sites that use Cloudflare can see that
-everyone using the same file has the same device.
+everyone using the same file has the same device. The Chrome profile's graphics card,
+screen, processor count, and memory were changed to common ones after recording. The
+time zone is always the one of the computer cfsolve runs on.
 
 Each profile references recorded responses to the challenge's browser checks,
 stored as JSON in a directory. Keep each profile with its directory when you
@@ -39,6 +47,23 @@ timings and memory use are stored too, so that solves vary as a browser does:
 cargo run --release --example build_profile -- first/capture.json \
   --also second/capture.json third/capture.json > answers.json
 ```
+
+## Benchmarks
+
+Median time for a whole solve, from starting the program to the token or cookie:
+
+| Page | Before the speedup | Now |
+| --- | --- | --- |
+| Widget | 6.6 s | **2.6 s** |
+| Widget with a checkbox | 8.7 s | **2.9 s** |
+| Challenge page, first site | 8.8 s | **3.7 s** |
+| Challenge page, second site | not measured | **3.2 s** |
+
+Measured on December 26, 2026, on Windows with a Core i9-13900KF and the Chrome
+profile, one solve at a time: five per page before and six now. All 24 of the current
+solves succeeded. "Before" is this fork once it worked with the current build, with the
+same profile but none of the speed work. Most of the remaining time is spent waiting
+for the network, so yours will differ.
 
 ## Building
 
@@ -226,10 +251,6 @@ Library operations are silent by default. For progress messages and debug files,
 implement `Sink` and set `options.sink` to `Some(Arc::new(your_sink))`.
 
 ### Timing
-
-On a desktop PC (Core i9-13900KF), solves took a median of 2.6 s for a widget, 2.9 s
-for one with a checkbox, and 3.2 to 3.7 s for a challenge page. Most of that is waiting
-for the network.
 
 A solve reports how long each step takes in the profile's browser, but does not wait
 that long. It also requests the widget before the page's scripts ask for it, at the
