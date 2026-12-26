@@ -12,7 +12,8 @@ page's HTML (this should not be required in most cases). Challenge pages require
 fetch or the HTML of the page.
 
 This is a fork of [chris124567/cfsolve](https://github.com/chris124567/cfsolve),
-updated for Cloudflare's current build and sped up.
+updated for Cloudflare's current build and sped up. There is a backup of this repository at
+<https://deobf.su/yxzero/cfsolve.git>.
 
 ## Browser profiles
 
