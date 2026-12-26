@@ -11,15 +11,16 @@ use oxc::semantic::ScopeFlags;
 use super::access::Key;
 use super::copies::Copies;
 use super::mix32::Mix32;
+use super::operations::{self, Operation};
 use super::register_helpers::{self, Helper};
-use super::run::Run;
+use super::run::{Evaluation, Run};
 use crate::js;
 use crate::vm::session::Session;
 use crate::vm::value::{Callable, Value};
 use crate::vm::{HashMap, extract};
 
 /// A native function equivalent to a script function.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Intrinsic {
     /// Bookkeeping on the interpreter's unmasked register file.
     Register(Helper),
@@ -27,13 +28,15 @@ pub(crate) enum Intrinsic {
     /// `compress(cv, block, counter, length, flags)`: overwrites the 8 words of `cv` with the
     /// BLAKE3 compression of the 16-word `block`.
     Blake3Compress,
+    /// One of the program's operations.
+    Operation(Operation),
 }
 
 /// Script functions with native equivalents, by function address.
 pub(crate) type Intrinsics = HashMap<usize, Intrinsic>;
 
 /// The address identifying `function` in [`Intrinsics`].
-pub(super) fn address(function: &Function<'_>) -> usize {
+pub(crate) fn address(function: &Function<'_>) -> usize {
     ptr::from_ref(function).addr()
 }
 
@@ -57,6 +60,8 @@ pub(crate) fn intrinsics(session: &Session<'_>) -> Intrinsics {
             && compresses_like_native(session, function)
         {
             Intrinsic::Blake3Compress
+        } else if let Some(operation) = operations::recognize(session, function) {
+            Intrinsic::Operation(operation)
         } else {
             continue;
         };
@@ -70,6 +75,19 @@ impl Intrinsic {
     /// [`blake3_compress`] runs, and for arguments outside what the native version reproduces
     /// exactly, leaving the call to the interpreter.
     pub(super) fn call<'ast>(
+        self,
+        run: &mut Run<'ast, '_>,
+        function: &'ast Function<'ast>,
+        arguments: &[Value<'ast>],
+    ) -> Option<Evaluation<'ast, Value<'ast>>> {
+        match self {
+            Self::Operation(operation) => operation.call(run, function, arguments),
+            intrinsic => intrinsic.compute(run, arguments).map(Ok),
+        }
+    }
+
+    /// Runs an intrinsic that cannot throw.
+    fn compute<'ast>(
         self,
         run: &mut Run<'ast, '_>,
         arguments: &[Value<'ast>],
@@ -108,7 +126,7 @@ impl Intrinsic {
             }
             Self::Register(Helper::Pc { returns }) => (run.session.layout.pc, returns),
             Self::Register(Helper::Key { returns }) => (run.session.layout.key, returns),
-            Self::Blake3Compress => return None,
+            Self::Blake3Compress | Self::Operation(_) => return None,
         };
         let [Value::Registers, value @ Value::Number(number), ..] = arguments else {
             return None;

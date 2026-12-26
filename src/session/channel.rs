@@ -11,9 +11,10 @@ use super::timing::{self, Timer};
 use crate::challenge::codec;
 use crate::challenge::program::SessionEncoder;
 use crate::challenge::source::InitialRequest;
+use crate::challenge::wire::Results;
 use crate::error::Refused;
 use crate::http::{self, BrowserClient, Iframe};
-use crate::js::Payload;
+use crate::js::{Payload, Window};
 use crate::performance_clock;
 use crate::resource_timing::LoadTiming;
 
@@ -33,6 +34,10 @@ struct HeaderJson<'response> {
 /// A payload and its scheduled send time.
 pub(crate) struct Submission {
     pub plaintext: Payload,
+    /// Script globals the message's metrics report.
+    pub globals: Window,
+    /// The layouts of a probe program's results.
+    pub results: Option<Results>,
     /// When to send it, in epoch milliseconds.
     pub send_at: i64,
 }
@@ -108,14 +113,26 @@ impl Channel<'_> {
     pub(super) async fn submit(&self, submission: &Submission, stage: Stage) -> Result<PostResult> {
         let name = format!("{}payload.json", stage.prefix());
         self.sink.json(&name, &submission.plaintext)?;
-        let body = self.encoder.encode(&submission.plaintext);
-        timing::sleep_until(submission.send_at).await;
+        let results = submission.results.as_ref();
+        let message = self
+            .encoder
+            .message(&submission.plaintext, &submission.globals, results)?;
+        let body = self.encoder.encode(&message);
+        match self.encoder.read(&message, results) {
+            Ok(sent) => self
+                .sink
+                .json(&format!("{}sent.json", stage.prefix()), &sent)?,
+            Err(error) => self.sink.progress(&format!(
+                "Warning: the message does not read back: {error:#}"
+            )),
+        }
+        timing::skip_until(submission.send_at);
         self.post(body, stage).await
     }
 
     /// Posts encoded `body` and decodes the returned program. Saves each part of the response
     /// before checking it, so failures leave diagnostics.
-    pub(super) async fn post(&self, body: String, stage: Stage) -> Result<PostResult> {
+    pub(super) async fn post(&self, body: Vec<u8>, stage: Stage) -> Result<PostResult> {
         use base64::Engine as _;
 
         let (client, sink, request) = (self.client, self.sink, self.request);

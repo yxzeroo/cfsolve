@@ -22,7 +22,7 @@ fn main() -> Result<()> {
     for session in sessions {
         let name = session.file_name().context("a session has no name")?;
         let out = output.join("sessions").join(name);
-        match capture::reread_session(&session, &out) {
+        match capture::read_payloads(&session, &out) {
             Ok(count) => println!("{}: {count} payloads", session.display()),
             Err(error) => println!("{}: {error:#}", session.display()),
         }

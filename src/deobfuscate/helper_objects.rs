@@ -111,7 +111,7 @@ impl<'a> Inline<'_, 'a> {
     /// Records a single-write object, function, or alias with the properties known at this
     /// assignment.
     fn record(&mut self, id: Id, value: &Expression<'a>) {
-        if !self.analysis.bindings.is_written_once(&id) {
+        if !self.analysis.bindings().is_written_once(&id) {
             return;
         }
         match value.get_inner_expression() {
@@ -207,7 +207,7 @@ impl<'a> VisitMut<'a> for Inline<'_, 'a> {
             for statement in statements.iter() {
                 if let Statement::FunctionDeclaration(function) = statement
                     && let Some(id) = ast::function_id(function)
-                    && self.analysis.bindings.is_written_once(&id)
+                    && self.analysis.bindings().is_written_once(&id)
                     && ast::returned(function).is_some()
                 {
                     self.save_function(id, function)

@@ -9,14 +9,17 @@ use crate::js::{JsObject, JsValue, Options, json};
 use crate::stage2::analysis::recognize::ProbeView;
 use crate::stage2::reference;
 
-pub(crate) const OUTPUTS: [&str; 5] = [
-    reference::SHARED_RESULT,
+pub(crate) const OUTPUTS: [&str; 6] = [
+    reference::PRIVATE_TOKEN_RESULT,
+    reference::PRIVATE_TOKEN_RECEIPT,
     reference::PRIVATE_TOKEN_ELAPSED,
     reference::PRIVATE_TOKEN_ERROR,
     reference::PRIVATE_TOKEN_TOKEN,
     reference::PRIVATE_TOKEN_TIMESTAMP,
 ];
 
+/// The response header the probe reports as its receipt.
+pub(crate) const RECEIPT_HEADER: &str = "cf-chl-request-receipt";
 /// Maximum response length in UTF-16 code units, as limited by `substring`.
 const LIMIT_UTF16: usize = 2048;
 
@@ -24,6 +27,8 @@ const LIMIT_UTF16: usize = 2048;
 pub struct Fields {
     pub token_value: String,
     pub timestamp_value: String,
+    /// The session's marker before the status of a refused fetch.
+    pub refused: String,
     pub url_path: String,
     /// The session's option naming the platform segment of the request path.
     pub platform_property: String,
@@ -31,8 +36,16 @@ pub struct Fields {
 
 /// How the worker's fetch settled.
 pub enum WorkerOutcome {
-    Response { ok: bool, status: u16, text: String },
-    Rejected { worker_error: String },
+    Response {
+        ok: bool,
+        status: u16,
+        text: String,
+        /// The [`RECEIPT_HEADER`] header.
+        receipt: Option<String>,
+    },
+    Rejected {
+        worker_error: String,
+    },
 }
 
 pub struct Measurement {
@@ -40,6 +53,9 @@ pub struct Measurement {
     pub started_ms: i64,
     pub finished_ms: i64,
 }
+
+/// The worker source reading [`RECEIPT_HEADER`].
+const RECEIPT_HEADER_READ: &str = r#":r.headers.get("cf-chl-request-receipt"),"#;
 
 impl Fields {
     /// Builds the resource URL using the family's platform segment and path.
@@ -53,7 +69,8 @@ impl Fields {
         )
     }
 
-    /// Builds a record from truncated response text or a fetch error, plus elapsed time.
+    /// Builds a record from truncated response text or a fetch error, plus elapsed time. Uses the
+    /// reference build's names for the probe's markers.
     pub fn collect(&self, input: &Measurement) -> Result<JsObject> {
         let elapsed = input
             .finished_ms
@@ -70,11 +87,20 @@ impl Fields {
         let mut fields =
             JsObject::from_iter(fields.map(|(field, value)| (field.to_owned(), value)));
         let result = match &input.outcome {
-            WorkerOutcome::Response { ok, status, text } => {
+            WorkerOutcome::Response {
+                ok,
+                status,
+                text,
+                receipt,
+            } => {
+                fields.insert(
+                    reference::PRIVATE_TOKEN_RECEIPT.to_owned(),
+                    receipt.clone().map_or(JsValue::Null, JsValue::String),
+                );
                 let text = if *ok {
                     text.clone()
                 } else {
-                    format!("status_{status}")
+                    format!("{}{status}", self.refused)
                 };
                 let units: Vec<u16> = text.encode_utf16().take(LIMIT_UTF16).collect();
                 String::from_utf16(&units).context("PAT substring ends in an unpaired surrogate")?
@@ -90,10 +116,10 @@ impl Fields {
                         format!("Error: {worker_error}")
                     }),
                 );
-                "E".into()
+                reference::PRIVATE_TOKEN_FAILED.to_owned()
             }
         };
-        fields.insert(reference::SHARED_RESULT.to_owned(), json!(result));
+        fields.insert(reference::PRIVATE_TOKEN_RESULT.to_owned(), json!(result));
         Ok(fields)
     }
 }
@@ -104,8 +130,10 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
         "isSecureContext",
         "no-cache",
         "follow",
-        "status_",
         "substring",
+        RECEIPT_HEADER_READ,
+        reference::PRIVATE_TOKEN_FAILED,
+        reference::PRIVATE_TOKEN_REFUSED,
         reference::PRIVATE_TOKEN_TIMEOUT_ERROR,
         reference::PRIVATE_TOKEN_WORKER_REPLIED,
         reference::PRIVATE_TOKEN_WORKER_ERROR,
@@ -117,6 +145,7 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
     Some(Fields {
         token_value: strings.decoded_after(reference::PRIVATE_TOKEN_TOKEN)?,
         timestamp_value: strings.decoded_after(reference::PRIVATE_TOKEN_TIMESTAMP)?,
+        refused: probe.session_name(reference::PRIVATE_TOKEN_REFUSED),
         url_path: strings.decoded_starting("/pat/")?,
         platform_property: probe.session_name(reference::PLATFORM_OPTION),
     })

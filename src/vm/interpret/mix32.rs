@@ -14,7 +14,7 @@ use crate::js;
 use crate::js::ast::{self, Script};
 use crate::vm::{HashMap, HashSet, extract};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Mix32 {
     seed: i32,
     rounds: [Round; 2],
@@ -22,7 +22,7 @@ pub(crate) struct Mix32 {
 }
 
 /// `x = (x ^ x >>> shift) * multiplier | 0`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Round {
     shift: u32,
     multiplier: f64,

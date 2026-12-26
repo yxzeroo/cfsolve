@@ -12,6 +12,7 @@ pub mod reduced_timing;
 pub(crate) mod source;
 pub mod state;
 pub mod tally;
+pub mod wire;
 
 pub use codec::decode_response;
 pub(crate) use source::is_hex_name;

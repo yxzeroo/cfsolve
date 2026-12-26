@@ -39,8 +39,8 @@ struct Remove<'b, 'a> {
 impl<'a> Remove<'_, 'a> {
     fn is_unused(&self, id: Id) -> bool {
         !id.is_global()
-            && self.analysis.bindings.references(&id) == 0
-            && !self.analysis.bindings.is_mapped_parameter(&id)
+            && self.analysis.bindings().references(&id) == 0
+            && !self.analysis.bindings().is_mapped_parameter(&id)
     }
 
     fn is_pure(&self, expression: &Expression<'a>) -> bool {
@@ -78,7 +78,7 @@ impl<'a> Remove<'_, 'a> {
         let removed = self.removed.get(&id).copied().unwrap_or(0);
         let writes = self
             .analysis
-            .bindings
+            .bindings()
             .write_count(&id)
             .saturating_sub(removed);
         let init = declarator.init.as_ref();

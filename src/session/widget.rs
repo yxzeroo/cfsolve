@@ -1,13 +1,20 @@
 //! Session entry points, and the widget session's shared protocol state.
 
+use std::sync::Arc;
+
 use anyhow::{Context, Result, bail};
+use base64::engine::general_purpose::STANDARD;
 use serde::Serialize;
+use tokio::task;
 use url::Url;
 use wreq::cookie::Cookie;
 
+use super::ahead::{self, IframeRequest};
 use super::challenge_page::{self, OrchestratorSession};
 use super::channel::{Channel, Origin, PostResult, Stage};
-use super::initial::{self, EmbeddingPage, Fetched, Merged};
+use super::initial::{self, EmbeddingPage, Fetched, Merged, Navigation};
+use super::stun::{self, StunAhead};
+use super::timing;
 use super::timing::Timer;
 use super::{Sink, interaction, probes};
 use crate::browser::{Page, Solve};
@@ -17,10 +24,10 @@ use crate::challenge::source::InitialRequest;
 use crate::embedding_page::extra_params;
 use crate::embedding_page::page::Widget;
 use crate::engine::Engine;
-use crate::error::{Error, Refused};
+use crate::error::{Error, Refused, StartOver};
 use crate::http::{self, BrowserClient, PageDocument};
 use crate::js::Options;
-use crate::performance_clock::Resolution;
+use crate::performance_clock::{self, PerformanceClock, Resolution};
 use crate::resource_timing::LoadTiming;
 use crate::script::Source;
 use crate::stage2::analysis::{self, Analysis, ProgramOutcome};
@@ -57,10 +64,21 @@ pub(crate) enum Expect<'widget> {
     Either,
 }
 
+/// Whether a solve can still start over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Attempt {
+    First,
+    Last,
+}
+
 /// Fetches `iframe` and saves its encoder and payload field map without sending anything.
 pub(crate) async fn prepare(client: &BrowserClient, sink: &dyn Sink, iframe: Url) -> Result<()> {
     // Opened on its own, the iframe has no page to name as its referrer.
-    let fetched = initial::fetch(client, sink, iframe, None).await?;
+    let request = IframeRequest {
+        url: iframe,
+        referrer: None,
+    };
+    let fetched = initial::fetch(client, sink, request).await?;
     let program = PreparedSession::try_new(&fetched.source, &fetched.iframe.url)?.into_program();
     save_encoder(sink, &program)?;
     save_request(sink, &program.request, &fetched.iframe.url, None)?;
@@ -74,29 +92,37 @@ pub(crate) async fn prepare(client: &BrowserClient, sink: &dyn Sink, iframe: Url
 pub(crate) async fn navigate(
     client: &BrowserClient,
     url: &Url,
-) -> Result<(PageDocument, LoadTiming)> {
+) -> Result<(PageDocument, Navigation)> {
+    let loader = Some(initial::load_ahead(client, url));
     let timer = Timer::start();
     let document = http::navigate(client, url).await?;
-    let navigation = timer.overall(document.url.as_str(), document.html.len() as u64);
-    Ok((document, navigation))
+    let timing = timer.overall(document.url.as_str(), document.html.len() as u64);
+    Ok((document, Navigation { timing, loader }))
 }
 
 /// Runs the named widget through completion, or uses the page's first widget if `expect` names
 /// none. For challenge pages, also runs the orchestrator and submits the clearance form.
-/// Rejects unexpected page types before sending.
+/// Rejects unexpected page types before sending. Fails with [`StartOver`] if this `attempt` is not
+/// the last and a new one will probably do better.
 pub(crate) async fn native(
     client: &BrowserClient,
     sink: &dyn Sink,
-    document: PageDocument,
-    navigation: LoadTiming,
+    (document, navigation): (PageDocument, Navigation),
     page: &Page,
     expect: Expect<'_>,
     solve: &Solve,
+    attempt: Attempt,
 ) -> Result<Outcome> {
-    let landing = land(client, sink, document, navigation, page, expect).await?;
+    let widget_id = extra_params::widget_id();
+    let guess = IframeRequest::guess(&document, page, expect, &widget_id);
+    let landing = land(client, sink, document, navigation, page, expect, &widget_id);
+    let (landing, iframe) =
+        ahead::load_iframe(client, sink, guess, landing, Landing::embedding_page).await?;
+    let stun = stun::gather_ahead(client, solve);
+    ahead::connect(client);
     let embedding_page = landing.embedding_page();
-    let session = start_widget(client, sink, page, embedding_page).await?;
-    let completion = session.solve(embedding_page, solve).await?;
+    let session = start_widget(client, sink, page, embedding_page, iframe).await?;
+    let completion = session.solve(embedding_page, solve, stun, attempt).await?;
     match landing {
         Landing::Site(_) => Ok(Outcome::Token(completion.token)),
         Landing::ChallengePage(orchestrator, _) => {
@@ -113,12 +139,13 @@ pub(crate) async fn send_first_payload(
     client: &BrowserClient,
     sink: &dyn Sink,
     document: PageDocument,
-    navigation: LoadTiming,
+    navigation: Navigation,
     page: &Page,
     expect: Expect<'_>,
 ) -> Result<()> {
-    let landing = land(client, sink, document, navigation, page, expect).await?;
-    start_widget(client, sink, page, landing.embedding_page()).await?;
+    let widget_id = extra_params::widget_id();
+    let landing = land(client, sink, document, navigation, page, expect, &widget_id).await?;
+    start_widget(client, sink, page, landing.embedding_page(), None).await?;
     Ok(())
 }
 
@@ -143,9 +170,10 @@ async fn land(
     client: &BrowserClient,
     sink: &dyn Sink,
     document: PageDocument,
-    navigation: LoadTiming,
+    navigation: Navigation,
     page: &Page,
     expect: Expect<'_>,
+    widget_id: &str,
 ) -> Result<Landing> {
     let status = document.status;
     let Some(challenge) = ChallengePage::parse(&document.html, &document.url)? else {
@@ -157,7 +185,9 @@ async fn land(
             Expect::ChallengePage => bail!(Error::NotChallenged),
             Expect::Either => None,
         };
-        let embedding_page = initial::render_page(client, sink, page, document, widget).await?;
+        let embedding_page =
+            initial::render_page(client, sink, page, document, navigation, widget, widget_id)
+                .await?;
         return Ok(Landing::Site(embedding_page));
     };
     if let Expect::Widget(_) = expect {
@@ -171,9 +201,10 @@ async fn land(
         client,
         sink,
         page,
-        navigation,
+        navigation.timing,
         challenge,
         document.referrer_policy,
+        widget_id,
     )
     .await?;
     Ok(Landing::ChallengePage(
@@ -183,17 +214,22 @@ async fn land(
 }
 
 /// Starts the session of the widget rendered by `embedding_page` by sending its first payload.
+/// Uses the `iframe` if it was requested ahead of the page.
 async fn start_widget<'caller>(
     client: &'caller BrowserClient,
     sink: &'caller dyn Sink,
     page: &Page,
     embedding_page: &EmbeddingPage,
+    iframe: Option<Fetched>,
 ) -> Result<WidgetSession<'caller>> {
-    let iframe_url = extra_params::iframe_url(&embedding_page.page, &embedding_page.script)?;
-    let referrer = embedding_page
-        .referrer_policy
-        .referrer(&embedding_page.page.url, &iframe_url);
-    let fetched = initial::fetch(client, sink, iframe_url, referrer).await?;
+    let fetched = match iframe {
+        Some(mut iframe) => {
+            // The page could only request it now.
+            iframe.navigation = iframe.navigation.moved_to(performance_clock::epoch_ms());
+            iframe
+        }
+        None => initial::fetch(client, sink, IframeRequest::of(embedding_page)?).await?,
+    };
     let prepared = PreparedSession::try_new(&fetched.source, &fetched.iframe.url)?;
     let (program, merged) = initial::merge(
         sink,
@@ -205,7 +241,9 @@ async fn start_widget<'caller>(
     )?;
     save_encoder(sink, &program)?;
     let encoder = program.session_encoder()?;
-    let body = encoder.encode(&merged.first);
+    let message = encoder.message(&merged.first, &merged.message_globals(), None)?;
+    sink.json("sent.json", &encoder.read(&message, None)?)?;
+    let body = encoder.encode(&message);
     save_request(sink, &program.request, &fetched.iframe.url, Some(&body))?;
     let channel = Channel {
         client,
@@ -214,6 +252,12 @@ async fn start_widget<'caller>(
         request: &program.request,
         encoder: &encoder,
     };
+    timing::skip_until(merged.send_at);
+    // Read what later payloads need from the script while the server answers.
+    let source = Arc::clone(&fetched.source);
+    task::spawn_blocking(move || {
+        source.facts();
+    });
     let returned = channel.post(body, Stage::Initial).await?;
     let analysis = analyze_probes(sink, &fetched.source, &returned.program)?;
     Ok(WidgetSession {
@@ -226,7 +270,6 @@ async fn start_widget<'caller>(
         merged,
         analysis,
         first_post: returned.fetch,
-        arrived_ms: returned.received_ms,
     })
 }
 
@@ -264,18 +307,20 @@ fn save_request(
     sink: &dyn Sink,
     request: &InitialRequest,
     iframe_url: &Url,
-    body: Option<&str>,
+    body: Option<&[u8]>,
 ) -> Result<()> {
+    use base64::Engine as _;
+
     let saved = RequestJson {
         url: request.url.as_str(),
         iframe_url: iframe_url.as_str(),
         headers: RequestHeaders {
             cf_chl: &request.cf_chl,
             cf_chl_ra: "0",
-            content_type: "text/plain;charset=UTF-8",
+            content_type: "application/octet-stream",
         },
         options: &request.options,
-        body,
+        body: body.map(|body| STANDARD.encode(body)),
     };
     sink.json("request.json", &saved)?;
     sink.progress("Saved fresh iframe and JavaScript");
@@ -289,8 +334,8 @@ struct RequestJson<'request> {
     iframe_url: &'request str,
     headers: RequestHeaders<'request>,
     options: &'request Options,
-    /// Absent until the body is built.
-    body: Option<&'request str>,
+    /// The body's bytes in base64. Absent until the body is built.
+    body: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -330,8 +375,6 @@ pub(crate) struct WidgetSession<'caller> {
     /// The first response's program analysis, which `stage2.json` saves.
     pub analysis: Analysis,
     pub first_post: LoadTiming,
-    /// When the first response's program arrived, in epoch milliseconds.
-    pub arrived_ms: i64,
 }
 
 /// Embedding context: a site page or Cloudflare challenge page. Both engines use a finer clock on
@@ -361,6 +404,11 @@ impl WidgetSession<'_> {
     #[must_use]
     pub(crate) fn clock_resolution(&self) -> Resolution {
         self.embedding.clock_resolution(self.client.engine())
+    }
+
+    /// The iframe's performance clock.
+    pub(crate) fn clock(&self) -> PerformanceClock {
+        PerformanceClock::from_epoch_origin(self.merged.timeline.origin_ms, self.clock_resolution())
     }
 
     fn channel(&self) -> Channel<'_> {
@@ -398,8 +446,24 @@ impl WidgetSession<'_> {
     }
 
     /// Answers probes and any requested checkbox program, through the completion token.
-    async fn solve(&self, embedding_page: &EmbeddingPage, solve: &Solve) -> Result<Completion> {
-        let mut submission = probes::prepare(self, solve).await?;
+    async fn solve(
+        &self,
+        embedding_page: &EmbeddingPage,
+        solve: &Solve,
+        stun: Option<StunAhead>,
+        attempt: Attempt,
+    ) -> Result<Completion> {
+        let mut submission = match probes::prepare(self, solve, stun).await {
+            Ok(submission) => submission,
+            // About one session in fifty has a probe no other has.
+            Err(error) => match Error::classify(error) {
+                Error::Unsupported(error) if attempt == Attempt::First => {
+                    self.sink.progress(&format!("{error:#}"));
+                    bail!(StartOver("a probe cannot be answered"))
+                }
+                error => bail!(error),
+            },
+        };
         let returned = self
             .channel()
             .submit(&submission.payload, Stage::Probes)
@@ -413,6 +477,13 @@ impl WidgetSession<'_> {
         let (outcome, listing) = self.outcome(&returned, Stage::Probes)?;
         let checkbox_program = match outcome {
             ProgramOutcome::Complete { token } => return self.complete(token, listing, &returned),
+            // Challenge pages ask for the checkbox about once in six solves, whether or not the one
+            // before was asked, and refuse most clicks.
+            ProgramOutcome::Interaction
+                if attempt == Attempt::First && self.embedding == Embedding::ChallengePage =>
+            {
+                bail!(StartOver("the challenge page asks for the checkbox"))
+            }
             ProgramOutcome::Interaction => crate::stage2::interaction::recover(&listing)?,
             ProgramOutcome::Other(_) => bail!(Refused::new(
                 Stage::Probes,
@@ -431,6 +502,7 @@ impl WidgetSession<'_> {
             submission,
             result,
             &returned.fetch,
+            &self.clock(),
             &solve.profile.document,
         )?;
         let returned = self

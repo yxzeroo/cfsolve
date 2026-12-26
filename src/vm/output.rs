@@ -1,12 +1,14 @@
 //! Disassembly values, effects, and exits for each feasible handler path. Byte-dependent values
 //! are concrete; register-dependent values remain expressions.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::iter;
 
 use oxc::syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
+
+use super::instructions::Instructions;
 
 /// A constant determined by program bytes.
 #[derive(Clone, Debug, PartialEq)]
@@ -228,7 +230,7 @@ pub struct Hidden {
 /// Every instruction reachable from a program's entry.
 #[derive(Clone, Debug, Default)]
 pub struct Listing {
-    pub instructions: BTreeMap<u32, Instruction>,
+    pub instructions: Instructions,
     /// Entries of the program's own functions.
     pub functions: Vec<Position>,
     pub failures: Vec<Failure>,

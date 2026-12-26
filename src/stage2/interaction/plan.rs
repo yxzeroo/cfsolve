@@ -8,9 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use super::{click, diagnostics, initialization, ui};
 use crate::candidates;
+use crate::challenge::wire::Results;
 use crate::js::{JsObject, JsValue, Payload, json};
+use crate::listing::Index;
 use crate::listing::query::Store;
-use crate::listing::{self, Index};
 use crate::stage2::payload::{
     self, Document, Environment, Layout, RecordTemplate, Recovered, State,
 };
@@ -35,6 +36,9 @@ pub struct Plan {
     pub initialization: initialization::Plan,
     pub proof_fields: ProofFields,
     pub envelope: Completion,
+    /// How the program writes the record, if it does so itself.
+    #[serde(skip)]
+    pub results: Option<Results>,
 }
 
 impl Plan {
@@ -120,44 +124,7 @@ pub fn recover(listing: &Listing) -> Result<Plan> {
         .iter()
         .find(|(_, text)| text.starts_with("var ") && text.ends_with(':'))
         .context("checkbox program has no proof worker configuration")?;
-    let (_, budget_field) = config
-        .strip_prefix("var ")
-        .and_then(|text| text.split_once("={"))
-        .context("unexpected proof configuration declaration")?;
-    let budget_field = budget_field.trim().trim_end_matches(':');
-    let suffix_field = strings
-        .range(config_pc + 1..)
-        .find_map(|(_, text)| {
-            text.strip_prefix("',")
-                .and_then(|text| text.strip_suffix(":'"))
-        })
-        .context("proof configuration has no suffix field")?;
-    let unique_literal = |field: &str| -> Result<JsValue> {
-        let values = literals
-            .iter()
-            .filter(|literal| literal.field == field)
-            .map(|literal| &literal.value);
-        candidates::at_most_one_distinct(values, &format!("proof field {field} literal"))?
-            .cloned()
-            .with_context(|| format!("proof field {field} has no literal"))
-    };
-    let budget_ms = unique_literal(budget_field)?
-        .as_f64()
-        .context("proof budget is not numeric")?;
-    ensure!(
-        budget_ms.is_finite() && budget_ms >= 0.0,
-        "invalid proof time budget"
-    );
-    let suffix = unique_literal(suffix_field)?
-        .as_str()
-        .context("proof suffix is not text")?
-        .to_owned();
-    let (prefix_pc, prefix_option) = prefix_option(&index, config_pc)?;
-    let iterations: BTreeSet<u64> = strings
-        .range(prefix_pc..config_pc)
-        .filter_map(|(_, text)| listing::decode_string(text, pool).ok()?.parse().ok())
-        .collect();
-    let iteration = candidates::exactly_one(iterations, "proof prefix iteration literal")?;
+    let proof = proof(&index, pool, config_pc, config)?;
     let envelope = envelope(&index, &record)?;
     let click = click::recover(&index)?;
     let diagnostics = diagnostics::recover(&index)?;
@@ -170,16 +137,13 @@ pub fn recover(listing: &Listing) -> Result<Plan> {
         &click.output,
     )?;
     Ok(Plan {
+        results: Results::recover(index.listing())
+            .context("reading the layout of the checkbox record")?,
         counter,
         click_delay_ms: click_delay(&index, &diagnostics.stack)?,
         record,
         payload,
-        proof: Proof {
-            budget_ms,
-            suffix,
-            prefix_option,
-            iteration,
-        },
+        proof,
         click,
         ui: ui::recover(&index)?,
         diagnostics,
@@ -220,22 +184,24 @@ fn click_delay(index: &Index<'_>, stack_field: &str) -> Result<u64> {
 /// The checkbox program record's status, message and clock fields.
 fn envelope(index: &Index<'_>, record: &RecordTemplate) -> Result<Completion> {
     let stores = index.stores();
+    // The status is followed by an empty message.
+    let message_after = |status: &Store| {
+        let next = stores.iter().find(|store| {
+            store.pc >= status.pc && store.object == status.object && store.key != status.key
+        })?;
+        (index.text(next.pc, &next.value).as_deref() == Some("")).then_some(next)
+    };
     // Look for field names throughout the program; they are not limited to the header.
     let status = candidates::exactly_one(
         stores.iter().filter(|store| {
-            matches!(store.value, Term::Const(Constant::Number(status))
+            let value = index.dereference(store.pc, &store.value);
+            matches!(value, Some((_, Term::Const(Constant::Number(status))))
                 if status == f64::from(COMPLETED_STATUS))
+                && message_after(store).is_some()
         }),
         "completed status write",
     )?;
-    let message = stores
-        .iter()
-        .find(|store| store.pc > status.pc && store.object == status.object)
-        .context("checkbox program has no completion message field")?;
-    ensure!(
-        index.text(message.pc, &message.value).as_deref() == Some(""),
-        "checkbox program success message is not empty"
-    );
+    let message = message_after(status).context("checkbox program has no completion message")?;
     // The record's own start mark is cleared after its clock marks are written.
     let removed = stores
         .iter()
@@ -347,29 +313,84 @@ fn proof_fields(index: &Index<'_>, config_pc: u32) -> Result<ProofFields> {
     })
 }
 
-/// Finds the proof prefix's read of `window._cf_chl_opt[key]` before a `"|"` separator. Returns
-/// its position and `key`.
-fn prefix_option(index: &Index<'_>, before: u32) -> Result<(u32, String)> {
-    let listing = index.listing();
-    let mut options = Vec::new();
-    let separators = index
-        .strings()
-        .range(..before)
-        .filter(|(_, text)| **text == "|");
-    for (&pc, _) in separators {
-        let Some((&previous, instruction)) = listing.instructions.range(..pc).next_back() else {
-            continue;
-        };
-        for effect in instruction.effects() {
-            if let Effect::Set(_, value) = effect
-                && let Some(key) = queries::option_read(index, previous, value)
-            {
-                options.push((previous, key));
+/// Reads the worker's settings from the declaration the program writes before the worker's source:
+/// `var <name>={<budget>:100,<prefix>:'<option>|<now>|<iteration>|',<suffix>:'...'};`, joined from
+/// literals and computed values. `config` is its first part, up to the budget.
+fn proof(index: &Index<'_>, pool: &str, config_pc: u32, config: &str) -> Result<Proof> {
+    let function = index.function_at(config_pc);
+    // The program joins the parts step by step; the last sum has all of them.
+    let parts = index
+        .effects_in(config_pc..function.end)
+        .filter_map(|(pc, effect)| match effect {
+            Effect::Set(_, value @ Term::Binary(BinaryOperator::Addition, _, _)) => {
+                Some(queries::summands(index, pc, value))
             }
-        }
-    }
-    candidates::at_most_one_distinct(options, "proof prefix options read")?
-        .context("proof prefix has no options read")
+            _ => None,
+        })
+        .filter(|parts| {
+            let first = parts.first();
+            first.is_some_and(|(pc, term)| index.text(*pc, term).as_deref() == Some(config))
+        })
+        .max_by_key(Vec::len)
+        .context("the proof configuration is never joined")?;
+    let literal = |(pc, term): &(u32, Term)| queries::literal(index, pool, *pc, term);
+    // A quoted member starts with `',<name>:'`.
+    let opens = |part: &(u32, Term)| {
+        literal(part).is_some_and(|text| {
+            text.as_str()
+                .is_some_and(|text| text.starts_with("',") && text.ends_with(":'"))
+        })
+    };
+    let quoted: Vec<&[(u32, Term)]> = {
+        let mut starts: Vec<usize> = (0..parts.len()).filter(|at| opens(&parts[*at])).collect();
+        // The first member is a number, so its successor starts with `,` alone.
+        let second = parts.iter().position(|part| {
+            literal(part).is_some_and(|text| {
+                text.as_str()
+                    .is_some_and(|text| text.starts_with(',') && text.ends_with(":'"))
+            })
+        });
+        starts.splice(0..0, second);
+        let ends = starts.iter().skip(1).copied().chain([parts.len()]);
+        starts
+            .iter()
+            .zip(ends)
+            .map(|(start, end)| &parts[start + 1..end])
+            .collect()
+    };
+    let budget_ms = parts
+        .get(1)
+        .and_then(literal)
+        .and_then(|budget| budget.as_f64())
+        .context("the proof budget is not a number")?;
+    ensure!(
+        budget_ms.is_finite() && budget_ms >= 0.0,
+        "invalid proof time budget"
+    );
+    let prefix_of = |member: &&[(u32, Term)]| {
+        let (pc, term) = member.first()?;
+        let option = queries::option_read(index, *pc, term)?;
+        let [bar, clock, second, iteration, third, ..] = &member[1..] else {
+            return None;
+        };
+        let bars = [bar, second, third].into_iter();
+        (bars.filter_map(literal).filter(|text| text == "|").count() == 3
+            && index.is_date_now(clock.0, &clock.1))
+        .then_some((option, literal(iteration)?.as_u64()?))
+    };
+    let (prefix_option, iteration) =
+        candidates::exactly_one(quoted.iter().filter_map(prefix_of), "proof prefix")?;
+    let suffixes = quoted
+        .iter()
+        .filter(|member| prefix_of(member).is_none())
+        .filter_map(|member| literal(member.first()?)?.as_str().map(str::to_owned));
+    let suffix = candidates::exactly_one(suffixes, "proof suffix")?;
+    Ok(Proof {
+        budget_ms,
+        suffix,
+        prefix_option,
+        iteration,
+    })
 }
 
 #[cfg(test)]
@@ -390,7 +411,7 @@ mod tests {
             "proof": {"budget_ms": 0, "suffix": "", "prefix_option": "", "iteration": 0},
             "click": {"output": "click", "fields": {}},
             "ui": {"output": "ui"},
-            "diagnostics": {"stack": "", "construct": 0, "callback_arity": 0, "console": "",
+            "diagnostics": {"stack": "", "construct": 0, "guarded": false, "console": "",
                 "stack_untouched": "", "stack_touched": "", "programmatic": ""},
             "initialization": {"literals": {}, "setup": "", "ready": "", "proof_started": ""},
             "proof_fields": {"nonce": "", "hashes": "", "workers": "", "elapsed": "",

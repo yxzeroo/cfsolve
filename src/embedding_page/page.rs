@@ -43,6 +43,8 @@ pub(crate) struct Layout {
     /// Widget positions set by embedding pages' stylesheets for this viewport, measured in the
     /// browser, by page URL. Each overrides the other position settings on its page.
     pub embedding_pages: BTreeMap<String, Placement>,
+    /// Whether the browser prefers dark pages, as `prefers-color-scheme` reports.
+    pub prefers_dark: bool,
 }
 
 impl Default for Layout {
@@ -57,6 +59,7 @@ impl Default for Layout {
             widget_left: 8.0,
             challenge_page: None,
             embedding_pages: BTreeMap::new(),
+            prefers_dark: false,
         }
     }
 }
@@ -122,9 +125,22 @@ pub(crate) struct Params {
     pub response_field_name: Option<String>,
     pub offlabel_show_privacy: Option<bool>,
     pub offlabel_show_help: Option<bool>,
+    /// What a challenge page tells the feedback form, which `render` takes as `_cpFb`.
+    pub page_feedback: Option<String>,
 }
 
 impl Params {
+    /// The widget a challenge page renders, as far as it can be known before the page's scripts
+    /// have run.
+    pub(crate) fn on_challenge_page(sitekey: &str, prefers_dark: bool) -> Self {
+        let known = |name: &str| match name {
+            "data-sitekey" => Some(sitekey),
+            "data-theme" => Some(if prefers_dark { "dark" } else { "light" }),
+            _ => None,
+        };
+        Self::from_attributes(known).expect("the widget has a sitekey")
+    }
+
     /// Explicit `turnstile.render` parameters, with defaults for all others. Names correspond
     /// to lowercase `data-<name>` attributes except `chlPageData`, which is supplied only
     /// through `render`.
@@ -137,7 +153,9 @@ impl Params {
             attributes.insert(format!("data-{}", name.to_ascii_lowercase()), value);
         }
         let mut params = Self::from_attributes(|name| attributes.get(name).copied())?;
-        params.chl_page_data = attributes.get("data-chlpagedata").map(ToString::to_string);
+        let given = |name: &str| attributes.get(name).map(ToString::to_string);
+        params.chl_page_data = given("data-chlpagedata");
+        params.page_feedback = given("data-_cpfb").filter(|value| !value.is_empty());
         Ok(params)
     }
 
@@ -175,6 +193,7 @@ impl Params {
             response_field_name: set("data-response-field-name").map(str::to_owned),
             offlabel_show_privacy: flag("data-offlabel-show-privacy"),
             offlabel_show_help: flag("data-offlabel-show-help"),
+            page_feedback: None,
         })
     }
 }
@@ -193,6 +212,10 @@ pub(crate) struct RenderedPage {
     /// Parent info (`pi`) before [`Self::signals`] adds mode and layout values.
     parent: ParentInfo,
 }
+
+/// The flags `api.js` reports about tools a page offers to browser agents. All are unset on pages
+/// that declare none, in browsers without such agents.
+const TOOL_SIGNALS: usize = 10;
 
 /// `wPr`: what `api.js` reports about the page around the widget, sent as the array
 /// [`Self::elements`].
@@ -214,36 +237,37 @@ impl PageSignals {
         let viewport = &parent.viewport;
         let optional = |value: Option<String>| value.map_or(JsValue::Undefined, JsValue::String);
         vec![
-            json!(self.custom_element_tags),  // d.cT
-            json!(self.root_attributes),      // ht.atrs
-            json!(self.referrer),             // pg.ref
-            json!(parent.form),               // pi.ffp
-            json!(parent.in_iframe),          // pi.ii
-            json!(parent.location),           // pi.lH
-            json!(parent.meta),               // pi.mL
-            optional(parent.pac.clone()),     // pi.pac
-            optional(parent.pad.clone()),     // pi.pad
-            json!(parent.fingerprint),        // pi.pfp
-            json!(parent.scripts),            // pi.sL
-            json!(parent.same_realm),         // pi.sR
-            json!(parent.stylesheets),        // pi.ssL
-            json!(parent.title),              // pi.t
-            json!(parent.elements),           // pi.tL
-            json!(parent.appearance),         // pi.vDa
-            json!(parent.error_handled),      // pi.vDeh
-            json!(parent.host),               // pi.vDhp
-            json!(parent.hidden_reason),      // pi.vDhr
-            json!(parent.implicit),           // pi.vDie
-            json!(parent.mode),               // pi.vDmd
-            json!(parent.mount),              // pi.vDmt
-            json!(parent.reasons),            // pi.vDrs
-            json!(parent.user_hidden),        // pi.vDuh
-            json!(viewport.height),           // pi.vDvp.height
-            json!(viewport.visibility_state), // pi.vDvp.visibilityState
-            json!(viewport.width),            // pi.vDvp.width
-            json!(parent.widget_position),    // pi.wp
-            json!(parent.xpath),              // pi.xp
-            json!(self.inner_width),          // w.iW
+            json!(self.custom_element_tags),                          // d.cT
+            json!(self.root_attributes),                              // ht.atrs
+            json!(self.referrer),                                     // pg.ref
+            json!(parent.form),                                       // pi.ffp
+            json!(parent.in_iframe),                                  // pi.ii
+            json!(parent.location),                                   // pi.lH
+            json!(parent.meta),                                       // pi.mL
+            optional(parent.pac.clone()),                             // pi.pac
+            optional(parent.pad.clone()),                             // pi.pad
+            json!(parent.fingerprint),                                // pi.pfp
+            json!(parent.scripts),                                    // pi.sL
+            json!(parent.same_realm),                                 // pi.sR
+            json!(parent.stylesheets),                                // pi.ssL
+            json!(parent.title),                                      // pi.t
+            json!(parent.elements),                                   // pi.tL
+            json!(parent.appearance),                                 // pi.vDa
+            json!(parent.error_handled),                              // pi.vDeh
+            json!(parent.host),                                       // pi.vDhp
+            json!(parent.hidden_reason),                              // pi.vDhr
+            json!(parent.implicit),                                   // pi.vDie
+            json!(parent.mode),                                       // pi.vDmd
+            json!(parent.mount),                                      // pi.vDmt
+            json!(parent.reasons),                                    // pi.vDrs
+            json!(parent.user_hidden),                                // pi.vDuh
+            json!(viewport.height),                                   // pi.vDvp.height
+            json!(viewport.visibility_state),                         // pi.vDvp.visibilityState
+            json!(viewport.width),                                    // pi.vDvp.width
+            json!(parent.widget_position),                            // pi.wp
+            json!(parent.xpath),                                      // pi.xp
+            json!(self.inner_width),                                  // w.iW
+            JsValue::Array(vec![JsValue::Bool(false); TOOL_SIGNALS]), // webMcpObserver.snapshot()
         ]
     }
 }
@@ -1012,7 +1036,9 @@ mod tests {
             r#"[[],[],"","nf",false,"http://127.0.0.1:8000/index.html",1,"n","n|n|n|0|0|0|0|","#,
             r#""htm>hea>met_ch>tit>-tscr_sr_as_de>-tbod>h1>p>-tdiv_cl_da_da_da>-t",1,true,0,"#,
             r#""19|3058264090",12,"always",false,"wrapper",null,true,"managed","wrapper",[],"#,
-            r#"false,813,"hidden",1280,"113.875|1272","/div[1]/div[1]",1280]"#,
+            r#"false,813,"hidden",1280,"113.875|1272","/div[1]/div[1]",1280,"#,
+            // Builds since 17ee31ac63b7 append this.
+            "[false,false,false,false,false,false,false,false,false,false]]",
         );
         assert_eq!(json!(signals).stringify().as_deref(), Some(expected));
     }

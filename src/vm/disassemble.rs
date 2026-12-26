@@ -18,7 +18,7 @@ use super::interpret::Way;
 use super::machine::{Loaded, Machine};
 use super::output::{Constant, Effect, Exit, Hidden, Instruction, Listing, Path, Position, Term};
 use super::value::Value;
-use super::{HashMap, convert, dataflow, encoded_strings, packed_names};
+use super::{HashMap, convert, dataflow, encoded_strings, layout, numbered_fields, packed_names};
 use crate::{candidates, profiling};
 
 impl Machine<'_> {
@@ -59,6 +59,7 @@ impl Machine<'_> {
             }
         }
         let mut listing = walk.listing;
+        listing.instructions = walk.instructions.into_iter().collect();
         // Discovery order must not affect the output.
         listing.functions[1..].sort_unstable();
         listing.hidden.sort_by(|first, second| {
@@ -69,6 +70,8 @@ impl Machine<'_> {
         fuse_method_calls(&mut listing, &exceptions);
         packed_names::fold_with_entries(&mut listing, &exceptions);
         encoded_strings::fold_with_entries(&mut listing, &exceptions);
+        numbered_fields::fold_with_entries(&mut listing, &exceptions);
+        layout::restore(&mut listing);
         profiling::report("VM");
         Ok(listing)
     }
@@ -76,7 +79,10 @@ impl Machine<'_> {
 
 #[derive(Default)]
 struct Walk {
+    /// Everything but the instructions.
     listing: Listing,
+    /// In the order they are reached.
+    instructions: Vec<(u32, Instruction)>,
     exceptions: BTreeSet<u32>,
     /// Reached program counters with their dispatch keys and the first instruction to reach each
     /// one, if any.
@@ -164,7 +170,7 @@ impl Walk {
             };
             self.probes.insert((pc, register), probe);
         }
-        self.listing.instructions.insert(pc, instruction);
+        self.instructions.push((pc, instruction));
         Ok(())
     }
 

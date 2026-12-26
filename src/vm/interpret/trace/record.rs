@@ -9,13 +9,16 @@ use oxc::ast::ast::Function;
 use oxc::syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 
 use self::Operand::{Fixed, Number, Symbolic, Text};
-use super::{Action, Expr, Id, Op, Output, Table, Trace, Traces};
+use super::{Action, Argument, Expr, Id, Op, Output, Part, Record, Table, Trace, Traces};
 use crate::js;
+use crate::vm::extract::Handler;
 use crate::vm::interpret::access::Key;
 use crate::vm::interpret::intrinsic::{self, Intrinsic};
+use crate::vm::interpret::operations::{self, Operation};
 use crate::vm::interpret::plan::{Expression, Name, Property, Statement, Target};
 use crate::vm::interpret::register_helpers::Helper;
 use crate::vm::interpret::run::Frame;
+use crate::vm::interpret::string_decoder::StringDecoder;
 use crate::vm::interpret::{Builtin, Invocation, Routine, Run, evaluate, semantics};
 use crate::vm::registers::{Member, Slots, Stored};
 use crate::vm::value::{Callable, Value};
@@ -52,6 +55,25 @@ impl<'a> Operand<'a> {
             _ => return None,
         })
     }
+}
+
+/// The parts of a string record, `[program, number, ..., [number, ...], ...]`.
+fn record(record: &Operand<'_>) -> Option<Record> {
+    let Operand::Array(fields) = record else {
+        return None;
+    };
+    let [Fixed(Value::Program), parts @ ..] = fields.as_slice() else {
+        return None;
+    };
+    let part = |field: &Operand<'_>| match field {
+        Number(i) => Some(Part::Number(*i)),
+        Operand::Array(numbers) => {
+            let ids = numbers.iter().map(Operand::id);
+            Some(Part::Numbers(ids.collect::<Option<_>>()?))
+        }
+        _ => None,
+    };
+    parts.iter().map(part).collect()
 }
 
 /// Records one path of a slot plan. Only local assignments, explicit register
@@ -97,7 +119,11 @@ impl<'s, 'a> Builder<'s, 'a> {
                 }
                 (Op::Truth(a, b), Op::Truth(c, d)) => a == c && b == d,
                 (Op::Unary(a, b), Op::Unary(c, d)) => a == c && b == d,
-                (Op::Table(a, b), Op::Table(c, d)) => b == d && Rc::ptr_eq(a, c),
+                (Op::Table(a, b), Op::Table(c, d)) | (Op::Element(a, b), Op::Element(c, d)) => {
+                    b == d && Rc::ptr_eq(a, c)
+                }
+                (Op::Decrypt(a), Op::Decrypt(b)) | (Op::Measure(a), Op::Measure(b)) => a == b,
+                (Op::Compute(f, a), Op::Compute(g, b)) => std::ptr::eq(*f, *g) && a == b,
                 _ => false,
             };
             if matched {
@@ -155,6 +181,7 @@ impl<'s, 'a> Builder<'s, 'a> {
                         Expr::Unary(UnaryOperator::Typeof, _),
                         Expr::Constant(Term::Const(Constant::String(_))),
                     ) => {}
+                    _ if self.output.conditions.is_empty() => return self.choose(expr),
                     _ => return None,
                 }
                 for (prev, t) in &self.output.conditions {
@@ -207,13 +234,21 @@ impl<'s, 'a> Builder<'s, 'a> {
                     continue;
                 }
                 if let (Expr::Register(i), Expr::Register(j)) = (&**l, expr) {
-                    let undefined = matches!(**r, Expr::Constant(Term::Const(Constant::Undefined)));
+                    // The register stands for a constant it equals.
+                    let value = match &**r {
+                        Expr::Constant(Term::Const(Constant::Undefined)) => {
+                            Some(Fixed(Value::Undefined))
+                        }
+                        Expr::Number(number) => Some(Number(*number)),
+                        Expr::Register(_) => Some(v.clone()),
+                        _ => None,
+                    };
                     let equal = self.at(*i) == self.at(*j);
                     if i != j {
                         self.emit(Op::Test(BinaryOperator::StrictEquality, *i, *j, equal), 0.0);
                     }
-                    if equal && undefined {
-                        return Some(Fixed(Value::Undefined));
+                    if equal {
+                        return value;
                     }
                 }
                 if matches!(expr, Expr::Unary(UnaryOperator::Typeof, _)) {
@@ -297,13 +332,8 @@ impl<'s, 'a> Builder<'s, 'a> {
         }
         match (&obj, &key) {
             (Operand::Array(values), Number(i)) => {
-                let x = self.at(*i);
-                let idx = convert::index(x)?;
-                let expected = self.constant(x).id()?;
-                self.emit(
-                    Op::Test(BinaryOperator::StrictEquality, *i, expected, true),
-                    0.0,
-                );
+                let idx = convert::index(self.at(*i))?;
+                self.expect(*i)?;
                 return values.get(idx).cloned();
             }
             (Operand::Object(obj), Fixed(Value::String(name))) => {
@@ -324,6 +354,9 @@ impl<'s, 'a> Builder<'s, 'a> {
                 }
                 if elements.iter().all(|v| matches!(v, Value::Undefined)) {
                     return Some(Fixed(Value::Undefined));
+                }
+                if let Some(&Value::Number(number)) = elements.get(index) {
+                    return Some(Number(self.emit(Op::Element(Rc::clone(table), *i), number)));
                 }
                 return None;
             }
@@ -374,15 +407,21 @@ impl<'s, 'a> Builder<'s, 'a> {
     fn read(&mut self, i: Id) -> Option<Operand<'a>> {
         let x = self.at(i);
         super::regular_register(self.invocation, x)?;
+        self.unwritten(i)?;
+        self.emit(Op::Register(i), x);
+        self.refine(Symbolic(Expr::Register(i)))
+    }
+
+    /// Requires the path not to have written register `i`.
+    fn unwritten(&mut self, i: Id) -> Option<()> {
         for index in 0..self.written.len() {
             let j = self.written[index];
-            if self.at(j) == x {
+            if self.at(j) == self.at(i) {
                 return None;
             }
             self.emit(Op::Test(BinaryOperator::StrictEquality, i, j, false), 0.0);
         }
-        self.emit(Op::Register(i), x);
-        self.refine(Symbolic(Expr::Register(i)))
+        Some(())
     }
 
     fn call(
@@ -460,6 +499,10 @@ impl<'s, 'a> Builder<'s, 'a> {
             {
                 return Some(this);
             }
+            Callable::Builtin(Builtin::MapHas) if matches!(&this, Fixed(Value::Map(map)) if map.borrow().is_empty()) =>
+            {
+                return Some(Fixed(Value::Bool(false)));
+            }
             Callable::Builtin(Builtin::MapGet) if matches!(&this, Fixed(Value::Map(map)) if map.borrow().is_empty()) =>
             {
                 return Some(Fixed(Value::Undefined));
@@ -495,13 +538,10 @@ impl<'s, 'a> Builder<'s, 'a> {
                     if *returns { Number(*i) } else { undefined }
                 }
                 (Intrinsic::Register(Helper::Read), [Fixed(Value::Registers), Number(i)])
-                    if self.at(*i) == session.layout.cells as f64 && self.written.is_empty() =>
+                    if self.at(*i) == session.layout.cells as f64 =>
                 {
-                    let cells = self.constant(session.layout.cells as f64).id()?;
-                    self.emit(
-                        Op::Test(BinaryOperator::StrictEquality, *i, cells, true),
-                        0.0,
-                    );
+                    self.expect(*i)?;
+                    self.unwritten(*i)?;
                     Fixed(Value::Cells)
                 }
                 (Intrinsic::Register(Helper::Read), [Fixed(Value::Registers), Number(i)]) => {
@@ -513,6 +553,9 @@ impl<'s, 'a> Builder<'s, 'a> {
                     self.output.effects.push(Action::Set(*i, val.expr()?));
                     undefined
                 }
+                (Intrinsic::Operation(operation), arguments) => {
+                    return self.operate(*operation, function, arguments);
+                }
                 _ => return None,
             });
         }
@@ -520,13 +563,150 @@ impl<'s, 'a> Builder<'s, 'a> {
             .record_decoder
             .is_some_and(|d| std::ptr::eq(d, *function))
         {
-            return None;
+            return match &args[..] {
+                [packed] | [packed, Fixed(Value::Undefined)] => self.decrypt(record(packed)?),
+                _ => None,
+            };
+        }
+        if let Some(unpacker) = session.string_decoder.and_then(|decoder| decoder.unpacker)
+            && unpacker.address == intrinsic::address(function)
+        {
+            let (fields, measures) = unpacker.record(&args)?;
+            let record = record(&Operand::Array(fields))?;
+            return match measures {
+                Fixed(Value::Bool(true)) => {
+                    let values = &self.trace.values;
+                    let length =
+                        super::unpack(self.invocation, &record, values, StringDecoder::measure)?;
+                    Some(Number(self.emit(Op::Measure(record), length)))
+                }
+                Fixed(Value::Undefined | Value::Bool(false)) => self.decrypt(record),
+                _ => None,
+            };
+        }
+        if scope.is_none()
+            && let Some(number) = self.compute(function, &args)
+        {
+            return Some(number);
         }
         let prev = self.closed;
         self.closed = scope.is_some();
         let val = self.function(function, this, args);
         self.closed = prev;
         val
+    }
+
+    /// The text of `record`.
+    fn decrypt(&mut self, record: Record) -> Option<Operand<'a>> {
+        let values = &self.trace.values;
+        let text = super::unpack(self.invocation, &record, values, StringDecoder::decrypt)?;
+        let Value::String(text) = text else {
+            return None;
+        };
+        let id = self.emit(Op::Decrypt(record), 0.0);
+        self.trace.texts.insert(id, text);
+        Some(Text(id))
+    }
+
+    /// Calls a helper that tests a text, such as its checksum, and returns a number.
+    fn compute(&mut self, function: &'a Function<'a>, args: &[Operand<'a>]) -> Option<Operand<'a>> {
+        let tests_text = args.iter().any(|argument| matches!(argument, Text(_)));
+        let arguments: Vec<Argument> = args
+            .iter()
+            .map(|argument| match argument {
+                Fixed(Value::Program) => Some(Argument::Program),
+                Number(i) => Some(Argument::Number(*i)),
+                Text(i) => Some(Argument::Text(*i)),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        if !tests_text {
+            return None;
+        }
+        let number = self.trace.computed(function, &arguments, self.invocation)?;
+        Some(Number(self.emit(Op::Compute(function, arguments), number)))
+    }
+
+    /// Performs one of the program's operations on values of its registers, as
+    /// [`Operation::call`] does.
+    fn operate(
+        &mut self,
+        operation: Operation,
+        function: &'a Function<'a>,
+        arguments: &[Operand<'a>],
+    ) -> Option<Operand<'a>> {
+        let session = self.invocation.session;
+        let symbolic = |operand: &Operand<'a>| matches!(operand, Symbolic(_));
+        Some(match (operation, arguments) {
+            (Operation::Same, [value @ (Symbolic(_) | Number(_)), ..]) => value.clone(),
+            (Operation::Callable, [value @ Symbolic(expr)]) => {
+                let other = Symbolic(Expr::Binary(
+                    BinaryOperator::StrictInequality,
+                    Box::new(Expr::Unary(UnaryOperator::Typeof, Box::new(expr.clone()))),
+                    Box::new(Expr::Constant(Term::Const(Constant::String(
+                        "function".to_owned(),
+                    )))),
+                ));
+                if self.test(&other)? {
+                    return self.throw_type_error();
+                }
+                value.clone()
+            }
+            (Operation::Callable, [Text(_) | Number(_)]) => return self.throw_type_error(),
+            (Operation::Get, [object @ Symbolic(_), key]) => {
+                self.get(object.clone(), key.clone())?
+            }
+            (Operation::Set, [Symbolic(object), key, value]) => {
+                let assigned = [object.clone(), key.expr()?, value.expr()?];
+                let action = Action::Property(Box::new(assigned));
+                self.output.effects.push(action);
+                Fixed(Value::Undefined)
+            }
+            (Operation::Add, [left, right]) if symbolic(left) || symbolic(right) => {
+                self.binary(BinaryOperator::Addition, left.clone(), right.clone())?
+            }
+            (Operation::Binary, [Number(number), left, right])
+                if symbolic(left) || symbolic(right) =>
+            {
+                let operator = operations::operator(session, function, self.at(*number))?;
+                self.expect(*number)?;
+                self.binary(operator, left.clone(), right.clone())?
+            }
+            (Operation::Unary, [Number(number), Symbolic(value)]) => {
+                let operator = operations::unary_operator(session, function, self.at(*number))?;
+                self.expect(*number)?;
+                Symbolic(Expr::Unary(operator, Box::new(value.clone())))
+            }
+            (Operation::SetCell, [Operand::Cell(cell), value]) => {
+                let action = Action::SetCell(*cell, value.expr()?);
+                self.output.effects.push(action);
+                Fixed(Value::Undefined)
+            }
+            (Operation::SameFunction, [left, right]) if symbolic(left) || symbolic(right) => {
+                Fixed(Value::Bool(false))
+            }
+            (Operation::DefineRegister, [Fixed(Value::Registers), _]) => Fixed(Value::Undefined),
+            _ => return None,
+        })
+    }
+
+    /// Ends the path as `throw new TypeError()` does.
+    fn throw_type_error<T>(&mut self) -> Option<T> {
+        let error = self.temp(Expr::Constant(Term::New {
+            callee: Box::new(Term::Global("TypeError".to_owned())),
+            arguments: vec![],
+        }));
+        self.output.effects.push(Action::Throw(error.expr()?));
+        self.thrown = true;
+        None
+    }
+
+    /// Requires `number` to have the value it has now.
+    fn expect(&mut self, number: Id) -> Option<()> {
+        let expected = self.constant(self.at(number)).id()?;
+        let same = Op::Test(BinaryOperator::StrictEquality, number, expected, true);
+        self.emit(same, 0.0);
+        Some(())
     }
 
     fn function(
@@ -714,6 +894,9 @@ impl<'s, 'a> Builder<'s, 'a> {
                     (UnaryOperator::Typeof, Text(_) | Operand::Chars(_)) => {
                         Fixed(Value::string("string"))
                     }
+                    (UnaryOperator::Typeof, Operand::Array(_) | Operand::Object(_)) => {
+                        Fixed(Value::string("object"))
+                    }
                     (
                         UnaryOperator::BitwiseNot
                         | UnaryOperator::UnaryNegation
@@ -778,21 +961,9 @@ impl<'s, 'a> Builder<'s, 'a> {
                                 self.binary(BinaryOperator::StrictInequality, bits, zero)?
                             }
                             Stored::Record => {
-                                let Operand::Array(fields) = &val else {
-                                    return None;
-                                };
-                                let [Fixed(Value::Program), nums @ .., Operand::Array(key)] =
-                                    fields.as_slice()
-                                else {
-                                    return None;
-                                };
-                                let ids = |values: &[Operand<'a>]| {
-                                    values.iter().map(Operand::id).collect::<Option<Vec<_>>>()
-                                };
                                 self.written.push(i);
-                                self.output
-                                    .effects
-                                    .push(Action::Record(i, ids(nums)?, ids(key)?));
+                                let action = Action::Record(i, record(&val)?);
+                                self.output.effects.push(action);
                                 return Some(val);
                             }
                         };
@@ -897,10 +1068,14 @@ impl<'s, 'a> Builder<'s, 'a> {
 impl<'a> Traces<'a> {
     /// Explore true branches before false branches, just like `explore`.
     pub(super) fn record(invocation: &Invocation<'_, 'a>) -> Option<Trace<'a>> {
+        let Handler::Function(handler) = invocation.handler else {
+            return None;
+        };
         let mut trace = Trace {
             order: vec![],
             ops: vec![],
             values: vec![invocation.pc as f64, invocation.key as f64],
+            texts: HashMap::default(),
             paths: Vec::new(),
         };
         let mut decisions = vec![];
@@ -930,7 +1105,7 @@ impl<'a> Traces<'a> {
                 closed: false,
             };
             let done = builder.function(
-                invocation.handler,
+                handler,
                 Fixed(Value::Undefined),
                 vec![Fixed(Value::Machine)],
             );

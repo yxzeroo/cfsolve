@@ -3,22 +3,23 @@
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::Serialize;
 
 use super::recognize::{ProbeView, Strings};
 use super::{audit, controller, discovery, envelope};
 use crate::candidates;
+use crate::challenge::wire::Results;
 use crate::js::{JsObject, JsValue};
 use crate::listing::Index;
 use crate::script::Source;
+use crate::stage2::caught;
 use crate::stage2::payload::{self, Layout};
 use crate::stage2::records::{Envelope, Probe, ProbePlan, WriteOrder};
 use crate::stage2::reference::ISOLATION_FAILURE_FIELDS;
 use crate::stage2::registry::{AUDIT_PROBE, Kind, Operation};
-use crate::stage2::trace::Trace;
 use crate::stage2::vocabulary::{self, Vocabulary};
-use crate::vm::{Failure, Position};
+use crate::vm::{Failure, Listing, Position};
 
 /// A recovered probe plan with supporting analysis evidence.
 pub struct Analysis {
@@ -118,12 +119,22 @@ struct ProbeArtifact<'analysis> {
     reference: Option<usize>,
 }
 
-/// Analyzes a probe program using the VM recovered from its session script.
-pub fn analyze(source: &Source, program: &[u8]) -> Result<Analysis> {
+/// Disassembles a program the server returned.
+fn disassemble(source: &Source, program: &[u8]) -> Result<Listing> {
     // Include `cf-chl-peek` when resolving hashed comparisons. The worker-fetch probe reads
     // this header but does not store its name as a program string.
     let machine = source.machine()?;
-    let listing = machine.disassemble_from(program, &[machine.entry()], &["cf-chl-peek"])?;
+    machine.disassemble_from(program, &[machine.entry()], &["cf-chl-peek"])
+}
+
+/// The layouts of the results `program` sends, if it lays them out itself.
+pub(crate) fn results(source: &Source, program: &[u8]) -> Result<Option<Results>> {
+    Results::recover(&disassemble(source, program)?)
+}
+
+/// Analyzes a probe program using the VM recovered from its session script.
+pub fn analyze(source: &Source, program: &[u8]) -> Result<Analysis> {
+    let listing = disassemble(source, program)?;
     let index = Index::new(&listing);
     let (pool_pc, pool) = index.pool()?;
     let discovery = discovery::discover(&index, pool)?;
@@ -152,6 +163,7 @@ pub fn analyze(source: &Source, program: &[u8]) -> Result<Analysis> {
             vocabulary.pin(position, names);
         }
     }
+    let labels = caught::labels(&index);
     let mut probes = Vec::new();
     let mut evidence = Vec::new();
     for (position, raw) in discovery.probes.into_iter().enumerate() {
@@ -203,6 +215,7 @@ pub fn analyze(source: &Source, program: &[u8]) -> Result<Analysis> {
             token: raw.token,
             input: raw.input,
             operation,
+            thrown: caught::of_probe(&labels, &raw.features),
             features: raw.features,
             writes: raw.writes,
             replay_literals,
@@ -223,8 +236,10 @@ pub fn analyze(source: &Source, program: &[u8]) -> Result<Analysis> {
         &scan.literals(),
     )?;
     let payload = scan.layout(&record_fields.counter)?;
-    let controller_trace = Trace::recover(source)
-        .and_then(|trace| controller_frame(&index, &evidence, trace.push.as_deref()?));
+    let results = Results::recover(&listing).context("reading the layouts of the results")?;
+    let trace = source.facts().trace.as_ref();
+    let controller_trace =
+        trace.and_then(|trace| controller_frame(&index, &evidence, trace.push.as_deref()?));
     Ok(Analysis {
         plan: ProbePlan {
             record_fields,
@@ -232,6 +247,7 @@ pub fn analyze(source: &Source, program: &[u8]) -> Result<Analysis> {
             payload,
             controller_trace,
             vocabulary: OnceLock::from(vocabulary),
+            results,
         },
         program_bytes: program.len(),
         instructions: listing.instructions.len(),

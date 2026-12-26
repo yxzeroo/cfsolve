@@ -9,11 +9,11 @@ use wreq::StatusCode;
 
 use crate::browser::Browser;
 use crate::embedding_page::page::Widget;
-use crate::error::Error;
+use crate::error::{Error, StartOver};
 use crate::http::{BrowserClient, PageDocument};
 use crate::performance_clock;
 use crate::resource_timing::LoadTiming;
-use crate::session::{self, Clearance, Discard, Expect, Outcome, Sink};
+use crate::session::{self, Attempt, Clearance, Discard, Expect, Navigation, Outcome, Sink};
 
 /// How one solve reaches the network, and where its diagnostics go.
 #[derive(Clone, Default)]
@@ -153,10 +153,13 @@ impl Browser {
         let expect = widget.map_or(Expect::Either, |widget| Expect::Widget(Some(widget)));
         let client = self.client(options)?;
         let sink = options.sink.as_deref().unwrap_or(&Discard);
-        let (document, navigation) = open(&client, Start::Navigate(page)).await?;
-        session::send_first_payload(&client, sink, document, navigation, &self.page, expect)
-            .await
-            .map_err(Error::classify)
+        performance_clock::with_own_clocks(async {
+            let (document, navigation) = open(&client, Start::Navigate(page)).await?;
+            session::send_first_payload(&client, sink, document, navigation, &self.page, expect)
+                .await
+                .map_err(Error::classify)
+        })
+        .await
     }
 
     /// Fetches the iframe at `iframe` and extracts its encoder and payload field map without
@@ -170,28 +173,46 @@ impl Browser {
             .map_err(Error::classify)
     }
 
-    /// Starts a fresh browser session at `start` and completes the widget specified by
-    /// `expect`.
+    /// Completes the widget specified by `expect` in a fresh browser session at `start`. Starts over
+    /// once if the first session goes wrong in a way that another probably will not.
     async fn solved(
         &self,
         start: Start<'_>,
         expect: Expect<'_>,
         options: &Options,
     ) -> Result<Outcome, Error> {
+        // A page the caller loaded cannot be loaded again.
+        if let Start::Navigate(url) = start {
+            let first = self.attempt(Start::Navigate(url), expect, options, Attempt::First);
+            match first.await {
+                Err(error) if error.is::<StartOver>() => {
+                    if let Some(sink) = &options.sink {
+                        sink.progress(&format!("Starting over: {error}"));
+                    }
+                }
+                finished => return finished.map_err(Error::classify),
+            }
+        }
+        self.attempt(start, expect, options, Attempt::Last)
+            .await
+            .map_err(Error::classify)
+    }
+
+    async fn attempt(
+        &self,
+        start: Start<'_>,
+        expect: Expect<'_>,
+        options: &Options,
+        attempt: Attempt,
+    ) -> anyhow::Result<Outcome> {
         let client = self.client(options)?;
         let sink = options.sink.as_deref().unwrap_or(&Discard);
-        let (document, navigation) = open(&client, start).await?;
-        session::native(
-            &client,
-            sink,
-            document,
-            navigation,
-            &self.page,
-            expect,
-            &self.solve,
-        )
+        performance_clock::with_own_clocks(async {
+            let landed = open(&client, start).await?;
+            let (page, solve) = (&self.page, &self.solve);
+            session::native(&client, sink, landed, page, expect, solve, attempt).await
+        })
         .await
-        .map_err(Error::classify)
     }
 
     async fn clear_from(&self, start: Start<'_>, options: &Options) -> Result<Clearance, Error> {
@@ -220,7 +241,7 @@ enum Start<'url> {
 async fn open(
     client: &BrowserClient,
     start: Start<'_>,
-) -> Result<(PageDocument, LoadTiming), Error> {
+) -> Result<(PageDocument, Navigation), Error> {
     let page = match start {
         Start::Navigate(url) => {
             return session::navigate(client, url)
@@ -232,7 +253,7 @@ async fn open(
     for set_cookie in &page.set_cookies {
         client.add_cookie(set_cookie, &page.url);
     }
-    let navigation = LoadTiming {
+    let timing = LoadTiming {
         url: page.url.to_string(),
         started_ms: performance_clock::epoch_ms() - i64::from(ESTIMATED_NAVIGATION_MS),
         started_sub_ms: 0.0,
@@ -247,6 +268,10 @@ async fn open(
         page.html,
         page.referrer_policy.as_deref(),
     );
+    let navigation = Navigation {
+        timing,
+        loader: None,
+    };
     Ok((document, navigation))
 }
 

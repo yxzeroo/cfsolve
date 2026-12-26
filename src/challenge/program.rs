@@ -2,7 +2,6 @@
 //! names. The encoding algorithms are implemented in `crate::challenge::codec`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::RangeInclusive;
 
 use anyhow::{Context, Result};
 use base64::engine::general_purpose::STANDARD;
@@ -25,14 +24,11 @@ use crate::challenge::merge::Mapping;
 use crate::challenge::payload::Field;
 use crate::challenge::source::{self, InitialRequest};
 use crate::challenge::state::ScriptState;
+use crate::challenge::wire::{Results, Serializer};
 use crate::js::ast::{self, Binding, Script};
-use crate::js::{JsValue, Options, Payload};
+use crate::js::{JsObject, JsValue, Options, Payload, Window};
 use crate::script::Source;
 use crate::{candidates, vm};
-
-/// The session's base64 alphabet: 64 distinct characters, optionally followed by the padding
-/// character.
-const ALPHABET_LENGTH: RangeInclusive<usize> = 64..=65;
 
 /// One session's encoding parameters and payload template. The string fields keep the original
 /// JavaScript for `encoder.json`; encoding uses validated encoding parameters.
@@ -51,6 +47,7 @@ pub struct ExtractedProgram {
     /// The encoder's IIFE with its browser-facing statements removed.
     pub bootstrap: String,
     pub(crate) codec: Codec,
+    pub serializer: Serializer,
     /// The payload template's fields, in the order the session writes them.
     pub payload_fields: Vec<Field>,
 }
@@ -60,8 +57,15 @@ impl ExtractedProgram {
     pub fn session_encoder(&self) -> Result<SessionEncoder> {
         let mut seed = [0; SEED_LENGTH];
         getrandom::fill(&mut seed).context("drawing the session key seed")?;
+        // `(options.<messages> || {}).<language>`
+        let (messages, name) = self.serializer.language();
+        let language = self.request.options.get(messages);
+        let language = language.and_then(|messages| messages.get(name));
+        let language = language.and_then(JsValue::as_str).map(str::to_owned);
         Ok(SessionEncoder {
             codec: self.codec.clone(),
+            serializer: self.serializer.clone(),
+            language,
             seed,
         })
     }
@@ -83,7 +87,6 @@ impl ExtractedProgram {
             key_secret: self.codec.secret.iter().copied().map(char::from).collect(),
             initialize_key: &self.initialize_key,
             bootstrap: &self.bootstrap,
-            alphabet: &self.codec.alphabet_text,
             modulus: self.codec.modulus.to_str_radix(16),
             payload_fields: payload_fields.collect(),
         }
@@ -103,7 +106,6 @@ pub struct EncoderJson<'program> {
     pub key_secret: String,
     pub initialize_key: &'program str,
     pub bootstrap: &'program str,
-    pub alphabet: &'program str,
     pub modulus: String,
     pub payload_fields: Vec<ExportedField<'program>>,
 }
@@ -164,7 +166,10 @@ impl<'source> PreparedSession<'source> {
             .decode(initial_program.trim())
             .context("decoding the initial VM program")?;
         // The program installs the key transform as `window[name] = factory(secret)`.
-        let installed = installed::read(source, &initial_program)?;
+        let listing = source.disassemble(&initial_program)?;
+        let installed = installed::read_listing(&listing);
+        let serializer =
+            Serializer::recover(&listing).context("recovering the payload serializer")?;
         let secret = installed.built.get(&root.key_transform).with_context(|| {
             format!(
                 "the initial VM program does not build the key transform {}",
@@ -187,7 +192,8 @@ impl<'source> PreparedSession<'source> {
             initialize_key,
             installed,
             bootstrap: root.bootstrap,
-            codec: Codec::try_new(&root.alphabet, root.modulus, secret, root.seed_marker)?,
+            codec: Codec::try_new(root.modulus, secret, root.seed_marker)?,
+            serializer,
             payload_fields,
         };
         Ok(Self { script, program })
@@ -216,7 +222,6 @@ impl<'source> PreparedSession<'source> {
 /// State contributed by the encoder's enclosing IIFE.
 struct Root {
     key_transform: String,
-    alphabet: String,
     modulus: BigUint,
     seed_marker: u8,
     bootstrap: String,
@@ -230,9 +235,6 @@ impl Root {
     ) -> Result<Self> {
         Ok(Self {
             key_transform: key_transform(script, definition)?,
-            alphabet: base64_alphabet(ast::string_literals(|literals| {
-                literals.visit_function_body(root);
-            }))?,
             modulus: rsa_modulus(script, root)?,
             seed_marker: seed_marker(script, root)?,
             bootstrap: bootstrap(script, root),
@@ -290,21 +292,6 @@ fn key_transform(script: Script<'_>, definition: &Expression<'_>) -> Result<Stri
         .filter(|name| *name != "Number" && !assigned(name))
         .map(str::to_owned);
     candidates::exactly_one(unbound, "VM-defined key transform")
-}
-
-/// Finds the custom base64 alphabet in `candidates`: a string with 64 distinct ASCII characters and
-/// optional trailing padding.
-pub(crate) fn base64_alphabet(candidates: impl IntoIterator<Item = String>) -> Result<String> {
-    let alphabets = candidates.into_iter().filter(|candidate| {
-        if !candidate.is_ascii() || !ALPHABET_LENGTH.contains(&candidate.len()) {
-            return false;
-        }
-        let distinct: BTreeSet<&u8> = candidate.as_bytes()[..64].iter().collect();
-        distinct.len() == 64
-    });
-    let mut alphabet = candidates::exactly_one(alphabets, "custom base64 alphabet")?;
-    alphabet.truncate(64);
-    Ok(alphabet)
 }
 
 /// Finds the `BigInt("0x...")` modulus wide enough to encrypt the seed.
@@ -570,13 +557,42 @@ impl<'a> Visit<'a> for Components<'_, 'a> {
 /// padding length selects a symmetric key from that seed.
 pub struct SessionEncoder {
     codec: Codec,
+    serializer: Serializer,
+    /// The language of the options' messages.
+    language: Option<String>,
     seed: [u8; SEED_LENGTH],
 }
 
 impl SessionEncoder {
+    /// The message for `payload`, with metrics read from the script's `globals`. A probe
+    /// program's payload also needs the layouts of its `results`.
+    pub fn message(
+        &self,
+        payload: &Payload,
+        globals: &Window,
+        results: Option<&Results>,
+    ) -> Result<Vec<u8>> {
+        let language = self.language.as_deref();
+        self.serializer
+            .serialize(payload, globals, language, results)
+    }
+
+    /// The request body holding `message`.
     #[must_use]
-    pub fn encode(&self, payload: &Payload) -> String {
-        self.codec.encode(payload, self.seed)
+    pub fn encode(&self, message: &[u8]) -> Vec<u8> {
+        self.codec.encode(message, self.seed)
+    }
+
+    /// The names of the fields the message format has in every record, in order.
+    #[must_use]
+    pub(crate) fn record_names(&self) -> &[String] {
+        self.serializer.record_names()
+    }
+
+    /// Reads `message` back, as its recipient does. Unlike the payload it was written from, this
+    /// has only what the message carries.
+    pub(crate) fn read(&self, message: &[u8], results: Option<&Results>) -> Result<JsObject> {
+        self.serializer.read(message, results)
     }
 }
 

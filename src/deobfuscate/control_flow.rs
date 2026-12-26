@@ -6,8 +6,16 @@
 //! order = "b|a".split("|"); cursor = 0; while (true) { switch (order[cursor++]) { ... } break; }
 //! ```
 //!
+//! Newer builds take the order from the character codes of a literal, with numeric case labels:
+//!
+//! ```js
+//! cursor = 0; while (true) { switch ("ba".charCodeAt(cursor++)) { case 97: ... } break; }
+//! ```
+//!
 //! Removes order and cursor assignments only if they are used solely by the dispatcher or never
 //! mentioned after the loop in the same statement list.
+
+use std::slice;
 
 use oxc::allocator::{CloneIn, GetAllocator, Vec};
 use oxc::ast::ast::{
@@ -37,6 +45,12 @@ struct Order<'a> {
     separator: &'a str,
 }
 
+impl<'a> Order<'a> {
+    fn labels(&self) -> impl Iterator<Item = Label<'a>> + use<'a> {
+        self.order.split(self.separator).map(Label::Text)
+    }
+}
+
 fn order<'a>(expression: &Expression<'a>, analysis: &Analysis<'a>) -> Option<Order<'a>> {
     let (id, value) = analysis.assignment(expression)?;
     let (order, [separator]) = ast::method_call(value, "split")? else {
@@ -64,17 +78,85 @@ fn zero(expression: &Expression<'_>, analysis: &Analysis<'_>) -> Option<Id> {
     analysis.target_id(&assignment.left)
 }
 
-/// A loop body `{ switch (order[cursor++]) { ... } break; }` and its setup bindings.
+/// A case label: an entry of a split order, or a UTF-16 code unit of an order literal.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Label<'a> {
+    Text(&'a str),
+    Code(u16),
+}
+
+/// Where a dispatcher reads its next label.
+#[derive(Clone, Copy)]
+enum Labels<'a> {
+    /// `order[cursor++]`, with the order split into this binding.
+    Split(Id),
+    /// `"order".charCodeAt(cursor++)`.
+    Codes(&'a str),
+}
+
+impl<'a> Labels<'a> {
+    fn label(self, test: &Expression<'a>) -> Option<Label<'a>> {
+        match self {
+            Self::Split(_) => ast::static_str(test).map(Label::Text),
+            Self::Codes(_) => {
+                let code = ast::number(test)?;
+                (code.fract() == 0.0 && (0.0..=f64::from(u16::MAX)).contains(&code))
+                    .then_some(Label::Code(code as u16))
+            }
+        }
+    }
+}
+
+/// A loop body `{ switch (order[cursor++]) { ... } break; }`, where its labels come from, and
+/// its cursor binding.
 struct Dispatcher<'b, 'a> {
     switch: &'b SwitchStatement<'a>,
-    array: Id,
+    labels: Labels<'a>,
     index: Id,
 }
 
 impl Dispatcher<'_, '_> {
-    fn setup(&self) -> [Id; 2] {
-        [self.array, self.index]
+    /// The bindings used only to run the dispatcher.
+    fn setup(&self) -> std::vec::Vec<Id> {
+        match self.labels {
+            Labels::Split(array) => vec![array, self.index],
+            Labels::Codes(_) => vec![self.index],
+        }
     }
+}
+
+/// Matches `cursor++` and returns the cursor binding.
+fn incremented(expression: &Expression<'_>, analysis: &Analysis<'_>) -> Option<Id> {
+    let Expression::UpdateExpression(update) = expression.get_inner_expression() else {
+        return None;
+    };
+    if update.operator != UpdateOperator::Increment || update.prefix {
+        return None;
+    }
+    let SimpleAssignmentTarget::AssignmentTargetIdentifier(index) = &update.argument else {
+        return None;
+    };
+    analysis.id(index)
+}
+
+/// Matches `order[cursor++]` or `"order".charCodeAt(cursor++)`.
+fn next_label<'a>(
+    discriminant: &Expression<'a>,
+    analysis: &Analysis<'a>,
+) -> Option<(Labels<'a>, Id)> {
+    let discriminant = discriminant.get_inner_expression();
+    if let Expression::ComputedMemberExpression(member) = discriminant {
+        let index = incremented(&member.expression, analysis)?;
+        return Some((
+            Labels::Split(analysis.expression_id(&member.object)?),
+            index,
+        ));
+    }
+    let (order, [cursor]) = ast::method_call(discriminant, "charCodeAt")? else {
+        return None;
+    };
+    let index = incremented(cursor.as_expression()?, analysis)?;
+    Some((Labels::Codes(ast::static_str(order)?), index))
 }
 
 fn dispatcher<'b, 'a>(
@@ -94,23 +176,11 @@ fn dispatcher<'b, 'a>(
     if jump.label.is_some() {
         return None;
     }
-    let Expression::ComputedMemberExpression(member) = switch.discriminant.get_inner_expression()
-    else {
-        return None;
-    };
-    let Expression::UpdateExpression(update) = member.expression.get_inner_expression() else {
-        return None;
-    };
-    if update.operator != UpdateOperator::Increment || update.prefix {
-        return None;
-    }
-    let SimpleAssignmentTarget::AssignmentTargetIdentifier(index) = &update.argument else {
-        return None;
-    };
+    let (labels, index) = next_label(&switch.discriminant, analysis)?;
     Some(Dispatcher {
         switch,
-        array: analysis.expression_id(&member.object)?,
-        index: analysis.id(index)?,
+        labels,
+        index,
     })
 }
 
@@ -119,7 +189,7 @@ fn dispatcher<'b, 'a>(
 /// order or cursor, repeated or missing labels, and labels left unused by the order string.
 fn flatten<'a>(
     dispatcher: &Dispatcher<'_, 'a>,
-    order: &Order<'a>,
+    order: impl Iterator<Item = Label<'a>>,
     prefix: &[Expression<'a>],
     span: Span,
     analysis: &Analysis<'a>,
@@ -130,7 +200,7 @@ fn flatten<'a>(
         if ast::mentions(&case.consequent, &dispatcher.setup(), analysis) {
             return None;
         }
-        let label = ast::static_str(case.test.as_ref()?)?;
+        let label = dispatcher.labels.label(case.test.as_ref()?)?;
         let mut body = case.consequent.clone_in_with_semantic_ids(allocator);
         match body.last() {
             Some(Statement::ContinueStatement(jump)) if jump.label.is_none() => {
@@ -148,8 +218,8 @@ fn flatten<'a>(
         let expression = expression.clone_in_with_semantic_ids(allocator);
         flattened.push(ast::expression_statement(expression, &analysis.ast))
     }
-    for label in order.order.split(order.separator) {
-        flattened.extend(cases.remove(label)?)
+    for label in order {
+        flattened.extend(cases.remove(&label)?)
     }
     cases
         .is_empty()
@@ -171,7 +241,7 @@ impl<'a> Unflatten<'_, 'a> {
         let setup = dispatcher.setup();
         setup
             .iter()
-            .any(|id| self.analysis.bindings.references(id) > 1)
+            .any(|id| self.analysis.bindings().references(id) > 1)
             && after.is_none_or(|after| ast::mentions(after, &setup, self.analysis))
     }
 
@@ -186,29 +256,50 @@ impl<'a> Unflatten<'_, 'a> {
         if for_loop.update.is_some() || test != Some(true) {
             return None;
         }
-        let Expression::SequenceExpression(init) = for_loop
+        let init = for_loop
             .init
             .as_ref()?
             .as_expression()?
-            .get_inner_expression()
-        else {
-            return None;
+            .get_inner_expression();
+        let init = match init {
+            Expression::SequenceExpression(sequence) => sequence.expressions.as_slice(),
+            init => slice::from_ref(init),
         };
-        let [prefix @ .., array, index] = init.expressions.as_slice() else {
-            return None;
-        };
-        let order = order(array, self.analysis)?;
-        let index = zero(index, self.analysis)?;
         let dispatcher = dispatcher(&for_loop.body, self.analysis)?;
-        if dispatcher.array != order.id || dispatcher.index != index {
+        let [before @ .., index] = init else {
+            return None;
+        };
+        if zero(index, self.analysis)? != dispatcher.index {
             return None;
         }
-        let prefix = if self.keeps_setup(&dispatcher, after) {
-            &init.expressions
-        } else {
-            prefix
-        };
-        flatten(&dispatcher, &order, prefix, for_loop.span, self.analysis)
+        let keep = self.keeps_setup(&dispatcher, after);
+        let kept = |prefix| if keep { init } else { prefix };
+        match dispatcher.labels {
+            Labels::Split(array) => {
+                let [prefix @ .., split] = before else {
+                    return None;
+                };
+                let order = order(split, self.analysis).filter(|order| order.id == array)?;
+                let prefix = kept(prefix);
+                flatten(
+                    &dispatcher,
+                    order.labels(),
+                    prefix,
+                    for_loop.span,
+                    self.analysis,
+                )
+            }
+            Labels::Codes(order) => {
+                let order = order.encode_utf16().map(Label::Code);
+                flatten(
+                    &dispatcher,
+                    order,
+                    kept(before),
+                    for_loop.span,
+                    self.analysis,
+                )
+            }
+        }
     }
 
     /// Expands a `while (true)` dispatcher at `position`, removing its setup unless later
@@ -236,8 +327,9 @@ impl<'a> Unflatten<'_, 'a> {
             };
             if let Some(expression) = expression
                 && setup_order.is_none()
+                && let Labels::Split(array) = dispatcher.labels
                 && let Some(order) = order(expression, analysis)
-                && order.id == dispatcher.array
+                && order.id == array
             {
                 setup_order = Some((earlier, order));
             } else if let Some(expression) = expression
@@ -248,21 +340,34 @@ impl<'a> Unflatten<'_, 'a> {
             } else if ast::mentions(&statements[earlier..=earlier], &setup, analysis) {
                 break;
             }
-            if setup_order.is_some() && setup_index.is_some() {
+            let ordered = setup_order.is_some() || matches!(dispatcher.labels, Labels::Codes(_));
+            if ordered && setup_index.is_some() {
                 break;
             }
         }
-        let ((order_position, order), index_position) = (setup_order?, setup_index?);
-        let flattened = flatten(&dispatcher, &order, &[], while_loop.span, analysis)?;
+        let mut removed = vec![setup_index?];
+        let flattened = match dispatcher.labels {
+            Labels::Split(_) => {
+                let (position, order) = setup_order?;
+                removed.push(position);
+                flatten(&dispatcher, order.labels(), &[], while_loop.span, analysis)?
+            }
+            Labels::Codes(order) => {
+                let order = order.encode_utf16().map(Label::Code);
+                flatten(&dispatcher, order, &[], while_loop.span, analysis)?
+            }
+        };
         let keep = self.keeps_setup(&dispatcher, Some(&statements[position + 1..]));
         statements[position] = flattened;
         self.changed = true;
         if keep {
             return Some(position);
         }
-        statements.remove(order_position.max(index_position));
-        statements.remove(order_position.min(index_position));
-        Some(position - 2)
+        removed.sort_unstable();
+        for &earlier in removed.iter().rev() {
+            statements.remove(earlier);
+        }
+        Some(position - removed.len())
     }
 }
 
@@ -346,6 +451,47 @@ mod tests {
                     < output.find("console.log(\"first\")").unwrap(),
                 "{output}"
             );
+        }
+    }
+
+    /// The dispatcher used since December 2026: labels are the code units of a literal.
+    #[test]
+    fn unflattens_character_code_orders() {
+        let cases = r#"switch ("\u1e13\u1e10\u1e12".charCodeAt(cursor++)) {
+                case 7696: console.log("second"); continue;
+                case 7698: return console.log("third");
+                case 7699: console.log("first"); continue;
+            } break;"#;
+        for source in [
+            format!(
+                "(function (cursor) {{ before(); cursor = 0; while (true) {{ {cases} }} }})();"
+            ),
+            format!("(function (cursor) {{ for (before(), cursor = 0; true;) {{ {cases} }} }})();"),
+            format!("(function (cursor) {{ before(); for (cursor = 0; true;) {{ {cases} }} }})();"),
+        ] {
+            let output = testing::transform(&source);
+            testing::assert_lacks(&output, &["switch", "charCodeAt", "cursor = 0"]);
+            let at = |text: &str| {
+                output
+                    .find(text)
+                    .unwrap_or_else(|| panic!("{text}: {output}"))
+            };
+            assert!(at("before()") < at("\"first\""), "{output}");
+            assert!(at("\"first\"") < at("\"second\""), "{output}");
+            assert!(at("\"second\"") < at("\"third\""), "{output}");
+        }
+        let source = |cases: &str| {
+            format!("(function (cursor) {{ cursor = 0; while (true) {{ {cases} }} }})();")
+        };
+        for unsupported in [
+            // A label the order never reaches, and one with no case.
+            cases.replace("\\u1e10", ""),
+            cases.replace("case 7696", "case 7697"),
+            cases.replace("cursor++", "++cursor"),
+            cases.replace("console.log(\"first\")", "console.log(cursor)"),
+        ] {
+            let output = testing::transform(&source(&unsupported));
+            assert!(output.contains("switch"), "{output}");
         }
     }
 

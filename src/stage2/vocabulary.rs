@@ -16,6 +16,7 @@ use rustc_hash::FxHashMap;
 use super::reference::REFERENCE;
 pub(crate) use crate::challenge::is_hex_name;
 use crate::js::{JsObject, JsValue};
+use crate::vm::is_field_name;
 
 /// Session names and the reference names they stand for.
 #[derive(Debug)]
@@ -142,6 +143,10 @@ impl Vocabulary {
         side: fn(&Names) -> &HashMap<String, String>,
         name: &str,
     ) -> Option<&String> {
+        // Numbered result fields mean the same in every session.
+        if is_field_name(name) {
+            return None;
+        }
         self.probes
             .get(index)
             .and_then(|local| side(local).get(name))
@@ -508,11 +513,18 @@ fn longest_run(
     best
 }
 
+/// Globals programs read that look like randomized names.
+const GLOBALS: [&str; 17] = [
+    "Array", "BigInt", "Boolean", "Date", "Error", "Function", "Image", "Math", "Number", "Object",
+    "Promise", "Proxy", "Reflect", "RegExp", "String", "Symbol", "Worker",
+];
+
 /// Whether a string could be one of the program's randomized names: four to nine letters and
 /// digits such as `XNWt6`, or a hex name (see [`is_hex_name`]).
 fn is_name(text: &str) -> bool {
     is_hex_name(text)
-        || ((4..=9).contains(&text.len())
+        || (!GLOBALS.contains(&text)
+            && (4..=9).contains(&text.len())
             && text.starts_with(|c: char| c.is_ascii_alphabetic())
             && text.chars().all(|c| c.is_ascii_alphanumeric())
             && text

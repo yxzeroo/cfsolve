@@ -2,11 +2,14 @@
 //! merges page parameters with iframe state.
 
 use std::mem;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use tokio::task::{self, JoinHandle};
 use url::Url;
 
 use super::Sink;
+use super::ahead::IframeRequest;
 use super::timing::Timer;
 use super::widget::Embedding;
 use crate::browser::Page;
@@ -16,11 +19,13 @@ use crate::challenge::{payload, source};
 use crate::embedding_page::extra_params::{self, ApiScript, LoaderResponse};
 use crate::embedding_page::page::{Layout, PageSignals, RenderedPage, Widget};
 use crate::engine::{self, Engine, Lines};
-use crate::http::{self, BrowserClient, Iframe, PageDocument, ReferrerPolicy, ScriptLoad};
+use crate::http::{
+    self, BrowserClient, Iframe, PageDocument, ReferrerPolicy, ResponseMetrics, ScriptLoad,
+};
 use crate::js::{JsValue, Options, Payload, Window, json};
 use crate::resource_timing::{LoadTiming, Reported, Timeline};
 use crate::script::Source;
-use crate::stage2::call_stack::{self, CaseOpcodes, ScriptPosition};
+use crate::stage2::call_stack::{self, OriginalCalls, ScriptPosition};
 use crate::stage2::payload::Environment;
 use crate::stage2::replay::Globals;
 use crate::{deep_stack, performance_clock};
@@ -44,9 +49,9 @@ pub(crate) struct Fetched {
     /// The iframe's inline challenge script, as served.
     pub javascript: String,
     /// The deobfuscated script, parsed once.
-    pub source: Source,
+    pub source: Arc<Source>,
     /// Original VM dispatch-case positions used for stack recovery.
-    pub cases: CaseOpcodes,
+    pub original_calls: OriginalCalls,
     /// Iframe navigation timing, which sets the origin for its performance clock.
     pub navigation: LoadTiming,
     /// Navigation referrer reported by the iframe's `document.referrer`.
@@ -82,7 +87,10 @@ pub(crate) struct FirstPayload {
     /// Evaluated payload fields.
     pub plaintext: Payload,
     /// Base time used to assign session timestamps, in epoch milliseconds.
-    pub marked_ms: i64,
+    /// The time from entering the payload builder to sending, as the sender reports it.
+    pub elapsed: i64,
+    /// When to send the payload, in epoch milliseconds.
+    pub send_at: i64,
 }
 
 impl FirstPayload {
@@ -108,15 +116,23 @@ impl FirstPayload {
             log.start(options);
         }
         let (merge_mark, marked_ms) = complete(options);
+        // What remains takes a few milliseconds.
+        let intervals = intervals.lasting(performance_clock::epoch_ms() + 5 - marked_ms);
         options.extend(state.timestamps(
             &payload::differences(fields),
             merge_mark,
             marked_ms,
-            intervals,
+            &intervals,
         ));
         sink.json(options_artifact, options)?;
         let window = installed.window;
-        let globals = payload::infer_globals(fields, &state, options, &window);
+        let globals = payload::infer_globals(
+            fields,
+            &state,
+            options,
+            &window,
+            program.serializer.selector_log(),
+        );
         let plaintext = payload::build(fields, options, &globals)?;
         Ok(Self {
             audit_globals,
@@ -125,7 +141,8 @@ impl FirstPayload {
             window,
             globals,
             plaintext,
-            marked_ms,
+            elapsed: intervals.send,
+            send_at: marked_ms + intervals.sent_after(),
         })
     }
 }
@@ -135,6 +152,10 @@ pub(crate) struct Merged {
     pub audit_globals: Globals,
     /// The first payload, which the probe payload extends.
     pub first: Payload,
+    /// When to send it, in epoch milliseconds.
+    pub send_at: i64,
+    /// The iframe's navigation, as the payloads report it.
+    pub document: LoadTiming,
     pub state: ScriptState,
     /// Window globals the initial program installed.
     pub window: Window,
@@ -152,6 +173,14 @@ pub(crate) struct Merged {
 }
 
 impl Merged {
+    /// Script globals the metrics of a message report.
+    #[must_use]
+    pub(crate) fn message_globals(&self) -> Window {
+        let mut globals = self.window.clone();
+        globals.extend(self.globals.clone());
+        globals
+    }
+
     /// Window values read by later payloads, including changes from first-payload calls.
     #[must_use]
     pub(crate) fn environment<'a>(
@@ -198,27 +227,36 @@ pub(crate) async fn render_page(
     sink: &dyn Sink,
     page: &Page,
     document: PageDocument,
+    navigation: Navigation,
     widget: Option<&Widget>,
+    widget_id: &str,
 ) -> Result<EmbeddingPage> {
     sink.save("page.html", document.html.as_bytes())?;
-    let widget_id = extra_params::widget_id();
-    let rendered = RenderedPage::render(&document.html, document.url.clone(), &widget_id, widget)?;
+    let rendered = RenderedPage::render(&document.html, document.url.clone(), widget_id, widget)?;
     // A page that renders its widget from script may load the loader from script too.
     let loader = rendered
         .loader_script
         .clone()
         .or_else(|| widget.map(|_| Url::parse(LOADER).expect("the loader URL is valid")))
         .context("page links no Turnstile loader script")?;
-    let (script, _) = fetch_loader(
+    let (mut script, load) = fetch_loader(
         client,
-        loader,
-        ScriptLoad::Classic,
-        &document.url,
-        document.referrer_policy,
+        LoaderRequest::new(
+            loader,
+            ScriptLoad::Classic,
+            &document.url,
+            document.referrer_policy,
+        ),
         page,
         Embedding::Site,
+        navigation.loader,
     )
     .await?;
+    script.place(
+        &load.starting_at(navigation.timing.ended_ms()),
+        &navigation.timing,
+        Embedding::Site.clock_resolution(client.engine()),
+    );
     Ok(EmbeddingPage::new(
         sink,
         rendered,
@@ -230,36 +268,112 @@ pub(crate) async fn render_page(
     ))
 }
 
-/// Fetches the loader at `url`, timing it through the last body byte and rounding the duration
-/// as browser resource timing does. `facts` say how the browser reports it.
-pub(crate) async fn fetch_loader(
-    client: &BrowserClient,
+/// A page's request for the loader.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LoaderRequest {
     url: Url,
     load: ScriptLoad,
-    page: &Url,
-    policy: ReferrerPolicy,
+    page: Url,
+    referer: Option<String>,
+}
+
+/// A page's navigation.
+pub(crate) struct Navigation {
+    pub timing: LoadTiming,
+    /// The loader, if it was requested ahead of the page; see [`load_ahead`].
+    pub loader: Option<LoaderAhead>,
+}
+
+/// A loader request made ahead of the page, and its response.
+pub(crate) struct LoaderAhead {
+    request: LoaderRequest,
+    loading: JoinHandle<Result<LoadedScript>>,
+}
+
+/// The loader as received.
+pub(crate) struct LoadedScript {
+    body_url: Url,
+    /// The `Timing-Allow-Origin` header.
+    allowed: String,
+    source: String,
+    network: ResponseMetrics,
+    timing: LoadTiming,
+}
+
+impl LoaderRequest {
+    /// The request `page`, with its referrer `policy`, makes for the loader at `url`.
+    pub(crate) fn new(url: Url, load: ScriptLoad, page: &Url, policy: ReferrerPolicy) -> Self {
+        Self {
+            referer: policy.referrer(page, &url),
+            url,
+            load,
+            page: page.clone(),
+        }
+    }
+
+    async fn send(&self, client: &BrowserClient) -> Result<LoadedScript> {
+        let referer = self.referer.as_deref();
+        let timer = Timer::start();
+        let response = http::fetch_script(client, &self.url, self.load, &self.page, referer)
+            .await
+            .context("fetching the Turnstile loader script")?;
+        let body_url = Url::parse(&response.uri().to_string())?;
+        let allowed = response
+            .headers()
+            .get("timing-allow-origin")
+            .map(http::header_text)
+            .unwrap_or_default();
+        let (body, network) = http::read_encoded(response).await?;
+        let source = String::from_utf8(body).context("loader script is not UTF-8")?;
+        let timing = timer.overall(self.url.as_str(), network.encoded_bytes);
+        Ok(LoadedScript {
+            body_url,
+            allowed,
+            source,
+            network,
+            timing,
+        })
+    }
+}
+
+/// Requests the loader most pages use while `page` itself is still loading. If the page turns out
+/// to use another, this has at least opened the connection to its server.
+pub(super) fn load_ahead(client: &BrowserClient, page: &Url) -> LoaderAhead {
+    let url = Url::parse(LOADER).expect("the loader URL is valid");
+    let request = LoaderRequest::new(url, ScriptLoad::Classic, page, ReferrerPolicy::default());
+    let (sender, sent) = (client.clone(), request.clone());
+    let loading = task::spawn(async move { sent.send(&sender).await });
+    LoaderAhead { request, loading }
+}
+
+/// Fetches the loader, timing it through the last body byte. `facts` say how the browser
+/// reports it. Uses the response to a request made `ahead` if it was for the same loader.
+pub(crate) async fn fetch_loader(
+    client: &BrowserClient,
+    request: LoaderRequest,
     facts: &Page,
     embedding: Embedding,
+    ahead: Option<LoaderAhead>,
 ) -> Result<(ApiScript, LoadTiming)> {
-    let referer = policy.referrer(page, &url);
-    let timer = Timer::start();
-    let response = http::fetch_script(client, &url, load, page, referer.as_deref())
-        .await
-        .context("fetching the Turnstile loader script")?;
-    let body_url = Url::parse(&response.uri().to_string())?;
-    let allowed = response
-        .headers()
-        .get("timing-allow-origin")
-        .map(http::header_text)
-        .unwrap_or_default();
-    let (body, network) = http::read_encoded(response).await?;
-    let source = String::from_utf8(body).context("loader script is not UTF-8")?;
-    let mut timing = timer.overall(url.as_str(), network.encoded_bytes);
-    timing.duration_ms = timing.duration_ms.round();
-    let timing_exposed = extra_params::timing_exposed(&url, page, &allowed);
+    let ahead = match ahead.filter(|ahead| ahead.request == request) {
+        Some(ahead) => ahead.loading.await.ok().and_then(Result::ok),
+        None => None,
+    };
+    let loaded = match ahead {
+        Some(loaded) => loaded,
+        None => request.send(client).await?,
+    };
+    let LoadedScript {
+        body_url,
+        allowed,
+        source,
+        network,
+        timing,
+    } = loaded;
+    let timing_exposed = extra_params::timing_exposed(&request.url, &request.page, &allowed);
     let response = LoaderResponse {
         body_url,
-        duration_ms: timing.duration_ms,
+        duration_ms: timing.duration_ms.round(),
         encoded_body_size: network.encoded_bytes,
         decoded_body_size: network.decoded_bytes,
         timing_exposed,
@@ -267,19 +381,19 @@ pub(crate) async fn fetch_loader(
         phases: facts.resource_timing.phases,
     };
     let timeline = facts.loader_timeline(embedding);
-    let script = ApiScript::from_source(url, &source, response, timeline, client.engine())?;
+    let script = ApiScript::from_source(request.url, &source, response, timeline, client.engine())?;
     Ok((script, timing))
 }
 
-/// Fetches the iframe at `iframe_url` with the navigation referrer `referrer`.
+/// Fetches the iframe and deobfuscates its script.
 pub(super) async fn fetch(
     client: &BrowserClient,
     sink: &dyn Sink,
-    iframe_url: Url,
-    referrer: Option<String>,
+    request: IframeRequest,
 ) -> Result<Fetched> {
+    let IframeRequest { url, referrer } = request;
     let timer = Timer::start();
-    let iframe = http::fetch_iframe(client, iframe_url, referrer.as_deref()).await?;
+    let iframe = http::fetch_iframe(client, url, referrer.as_deref()).await?;
     let navigation = timer.overall(iframe.url.as_str(), iframe.navigation.encoded_bytes);
     sink.save("iframe.html", iframe.html.as_bytes())?;
     let javascript = source::inline_javascript(&iframe.html)?;
@@ -291,14 +405,14 @@ pub(super) async fn fetch(
         iframe.html.len(),
         javascript.len()
     ));
-    let (text, cases) = deobfuscate(sink, javascript.clone()).await?;
+    let (text, original_calls) = deobfuscate(sink, javascript.clone()).await?;
     sink.save("iframe.deobfuscated.js", text.as_bytes())?;
     let source = Source::try_new(&text).context("parsing the deobfuscated iframe")?;
     Ok(Fetched {
         iframe,
         javascript,
-        source,
-        cases,
+        source: Arc::new(source),
+        original_calls,
         navigation,
         referrer,
     })
@@ -308,16 +422,21 @@ pub(super) async fn fetch(
 pub(super) async fn deobfuscate(
     sink: &dyn Sink,
     javascript: String,
-) -> Result<(String, CaseOpcodes)> {
-    let (deobfuscated, cases) = deep_stack::run("deobfuscation", move || {
-        call_stack::deobfuscate_with_cases(javascript)
+) -> Result<(String, OriginalCalls)> {
+    let (deobfuscated, original_calls) = deep_stack::run("deobfuscation", move || {
+        call_stack::deobfuscate_with_calls(javascript)
     })
     .await??;
     if let Some(unconverged) = deobfuscated.unconverged {
         sink.progress(&format!("Warning: {unconverged}"));
     }
-    Ok((deobfuscated.text, cases))
+    Ok((deobfuscated.text, original_calls))
 }
+
+/// How long after its document the iframe has the page's parameters, as Chrome captures show.
+const IFRAME_STARTUP_MS: i64 = 88;
+/// Time left to build and encode a payload.
+const ASSEMBLY_MS: i64 = 15;
 
 /// Merges collected page parameters into session options and recovers iframe state, returning
 /// the program and the first payload, which it saves as `payload.json`. Collection waits for the
@@ -346,7 +465,7 @@ pub(crate) fn merge(
     let message = extra_params::collect(
         &embedding_page.page,
         &embedding_page.layout,
-        page.loader_timeline(embedding_page.embedding),
+        &page.loader_timeline(embedding_page.embedding).varied(),
         &embedding_page.script,
         source::mode(&program.request.options),
     );
@@ -354,23 +473,23 @@ pub(crate) fn merge(
     let page_signals = message.signals.clone();
     let message = json!(message);
     let mut unset: Vec<String> = Vec::new();
-    let built = FirstPayload::build(
-        sink,
-        program,
-        state,
-        &page.intervals,
-        "options.json",
-        |options| {
-            let merged_at = performance_clock::epoch_ms();
-            unset = mapping.merge(
-                options,
-                &message,
-                &embedding_page.page.url.origin().ascii_serialization(),
-                merged_at,
-            );
-            (mapping.merged(), merged_at)
-        },
-    )?;
+    // The iframe sends its payload a fixed time after its document has loaded.
+    let intervals = page.widget_intervals(embedding_page.embedding);
+    let ready = performance_clock::epoch_ms() + ASSEMBLY_MS;
+    let document = fetched
+        .navigation
+        .finishing_at(ready - intervals.sent_after() - IFRAME_STARTUP_MS);
+    let built = FirstPayload::build(sink, program, state, intervals, "options.json", |options| {
+        // The page answers the iframe's request for parameters once the iframe has started.
+        let merged_at = document.ended_ms() as i64 + IFRAME_STARTUP_MS;
+        unset = mapping.merge(
+            options,
+            &message,
+            &embedding_page.page.url.origin().ascii_serialization(),
+            merged_at,
+        );
+        (mapping.merged(), merged_at)
+    })?;
     sink.progress(&format!(
         "Merged {} embedding page parameters into the session options; {} option(s) remain unset: {}",
         mapping.fields().len(),
@@ -380,7 +499,7 @@ pub(crate) fn merge(
     let resolution = embedding_page.embedding.clock_resolution(engine);
     let origin_ms = fetched.navigation.started_ms;
     let timeline = Timeline::new(origin_ms, resolution, page.resource_timing);
-    let navigation = timeline.navigation(&fetched.navigation);
+    let navigation = timeline.navigation(&document);
     let resources = built.state.timing.as_ref().map_or_else(Vec::new, |timing| {
         vec![
             timing.report(&navigation),
@@ -389,8 +508,7 @@ pub(crate) fn merge(
     });
     let mut first = built.plaintext;
     let options = &built.program.request.options;
-    let elapsed = page.intervals.send;
-    payload::append_send_time(&mut first, &built.state, options, &resources, elapsed);
+    payload::append_send_time(&mut first, &built.state, options, &resources, built.elapsed);
     sink.progress(&format!(
         "Built a {}-field payload for this session",
         first.len()
@@ -402,10 +520,12 @@ pub(crate) fn merge(
     let merged = Merged {
         audit_globals: built.audit_globals,
         first,
+        send_at: built.send_at,
+        document,
         state: built.state,
         window,
         globals: built.globals,
-        selector_log: payload::selector_log(&built.program.payload_fields),
+        selector_log: Some(built.program.serializer.selector_log().to_owned()),
         resources,
         timeline,
         navigation,

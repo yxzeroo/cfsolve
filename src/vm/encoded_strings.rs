@@ -12,6 +12,9 @@
 //! gives up on anything else. Each call of a decoder cell with a constant argument then becomes
 //! a load of the string the call returns, as [`super::packed_names`] does for names.
 //!
+//! Newer machines have the factory built in, and listings show it as [`STRING_FACTORY`]. A
+//! program calls it with `globalThis` and a key, and [`decode_text`] stands for its decoders.
+//!
 //! The listing does not show two things the evaluation relies on: `String.fromCharCode` is
 //! applied to the character buffer through a script helper the listing shows as a global whose
 //! first argument is an opaque function, and the register machine's return pops a numeric
@@ -19,6 +22,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::iter;
 use std::ops::Deref;
 use std::rc::Rc;
 
@@ -27,8 +31,9 @@ use base64::engine::general_purpose::{GeneralPurpose, NO_PAD};
 use oxc::syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 
 use super::dataflow::{self, Graph, Registers};
+use super::interpret::{STRING_FACTORY, decode_text};
 use super::output::{Constant, Effect, Exit, Instruction, Listing, Path, Term};
-use super::{HashMap, HashSet, disassemble};
+use super::{HashMap, disassemble};
 use crate::js;
 
 /// Instructions one evaluation may run before giving up. Decoding a constant takes a few dozen
@@ -62,11 +67,11 @@ pub(super) fn fold_with_entries(listing: &mut Listing, exceptions: &BTreeSet<u32
     // Each decoded effect's instruction, path, index and text.
     let mut decoded = Vec::new();
     let mut encoded = BTreeSet::new();
-    for (&pc, instruction) in &program.listing.instructions {
-        let Some(known) = entries.get(&pc) else {
+    for (place, (&pc, instruction)) in program.listing.instructions.iter().enumerate() {
+        let Some(known) = &entries[place] else {
             continue;
         };
-        let function = program.scopes.owner(pc);
+        let function = program.scopes.owners[place];
         for (way, path) in instruction.paths.iter().enumerate() {
             let mut temporaries = BTreeMap::new();
             // Temporaries holding decoded text, whose copies become loads of the text too.
@@ -80,7 +85,7 @@ pub(super) fn fold_with_entries(listing: &mut Listing, exceptions: &BTreeSet<u32
                 let text = if let Term::Call {
                     callee, arguments, ..
                 } = term
-                    && let Some(Fact::Decoder(_)) = fact(callee)
+                    && let Some(Fact::Decoder(_) | Fact::BuiltinDecoder(_)) = fact(callee)
                     && let Some(Fact::Text(text)) = &value
                     && let [argument] = arguments.as_slice()
                     && let Some(Fact::Text(argument)) = fact(argument)
@@ -135,10 +140,9 @@ struct Program<'listing> {
     start: Facts<'listing>,
     /// The register holding the global object, which the program never assigns.
     global: u8,
-    /// The register a called function reads its first argument from.
-    argument: u8,
-    /// The register a returning function leaves its result in.
-    result: u8,
+    /// The register a called function reads its first argument from and the one a returning
+    /// function leaves its result in, if known. Only running a program's own decoders needs them.
+    convention: Option<(u8, u8)>,
     scopes: Scopes<'listing>,
     /// Whether each function, run as a decoder factory, makes a decoder.
     factories: RefCell<HashMap<u32, bool>>,
@@ -208,7 +212,8 @@ impl<'listing> Program<'listing> {
         let unassigned = |register: &u8| !assigned.contains_key(register);
         let global = only(global_reads.into_iter().filter(unassigned))?;
         // Every path of each function's entry copies its argument from a register the program
-        // never assigns, as when the copy checks its type.
+        // never assigns, as when the copy checks its type. Functions starting with another
+        // argument are fewer.
         let arguments = listing.functions.iter().filter_map(|function| {
             let instruction = listing.instructions.get(&function.pc)?;
             let copied = instruction
@@ -224,9 +229,16 @@ impl<'listing> Program<'listing> {
                 });
             only(copied.collect::<Option<BTreeSet<_>>>()?)
         });
-        let argument = only(arguments.collect::<BTreeSet<_>>())?;
+        let mut copied: BTreeMap<u8, usize> = BTreeMap::new();
+        for register in arguments {
+            *copied.entry(register).or_default() += 1;
+        }
+        let argument = copied
+            .into_iter()
+            .max_by_key(|&(register, count)| (count, register));
+        let argument = argument.map(|(register, _)| register);
         let graph = Graph::new(listing);
-        let scopes = Scopes::new(listing, &graph);
+        let scopes = Scopes::new(listing);
         Some(Self {
             listing,
             graph,
@@ -236,8 +248,7 @@ impl<'listing> Program<'listing> {
             invariant,
             start,
             global,
-            argument,
-            result: only(results)?,
+            convention: argument.zip(only(results)),
             scopes,
             factories: RefCell::default(),
             decoded: RefCell::default(),
@@ -247,15 +258,17 @@ impl<'listing> Program<'listing> {
     /// Facts on entry to each instruction the program's functions and handlers reach, which
     /// start with only the fixed registers known. Handlers only fill in instructions nothing
     /// else reaches, so a catch path cannot erase what the normal path knows.
-    fn entries(&self) -> HashMap<u32, Facts<'listing>> {
+    fn entries(&self) -> Incoming<'listing> {
         let functions = self.listing.functions.iter().map(|function| function.pc);
         let hidden = self.listing.hidden.iter().map(|hidden| hidden.target.pc);
-        let mut entries = self.forward(self.exceptions.iter().copied());
-        entries.extend(self.forward(functions.chain(hidden)));
-        entries
+        let exceptional = self.forward(self.exceptions.iter().copied());
+        let normal = self.forward(functions.chain(hidden));
+        iter::zip(normal, exceptional)
+            .map(|(normal, exceptional)| normal.or(exceptional))
+            .collect()
     }
 
-    fn forward(&self, entries: impl IntoIterator<Item = u32>) -> HashMap<u32, Facts<'listing>> {
+    fn forward(&self, entries: impl IntoIterator<Item = u32>) -> Incoming<'listing> {
         let entries = entries.into_iter().map(|pc| (pc, self.start.clone()));
         self.graph.forward(
             entries,
@@ -273,7 +286,7 @@ impl<'listing> Program<'listing> {
                         else {
                             return false;
                         };
-                        arguments.len() == 1
+                        matches!(arguments.len(), 1 | 2)
                             && matches!(
                                 &**callee,
                                 Term::Reg(_) | Term::Temp(_) | Term::Cell(_) | Term::Call { .. }
@@ -282,7 +295,7 @@ impl<'listing> Program<'listing> {
                     _ => false,
                 })
             },
-            |pc, path, known| self.transfer(path, known, self.scopes.owner(pc)),
+            |place, path, known| self.transfer(path, known, self.scopes.owners[place]),
         )
     }
 
@@ -340,20 +353,21 @@ impl<'listing> Program<'listing> {
     /// What each function stores in each cell it assigns: a decoder, or text assigned before the
     /// function creates any function that reads the cell. `None` when it stores anything else
     /// there.
-    fn stored(
-        &self,
-        entries: &HashMap<u32, Facts<'listing>>,
-    ) -> BTreeMap<(u32, u32), Option<Fact<'listing>>> {
+    fn stored(&self, entries: &Incoming<'listing>) -> BTreeMap<(u32, u32), Option<Fact<'listing>>> {
         let mut stored = BTreeMap::new();
         // Where each function last assigns each cell.
         let mut last_set = BTreeMap::new();
         for &instruction in &self.stores {
             let pc = instruction.pc;
-            let Some(function) = self.scopes.owner(pc) else {
+            let place = self
+                .listing
+                .instructions
+                .place(pc)
+                .expect("the store is in the listing");
+            let Some(function) = self.scopes.owners[place] else {
                 continue;
             };
-
-            let known = entries.get(&pc);
+            let known = entries[place].as_ref();
             for path in &instruction.paths {
                 let mut temporaries = BTreeMap::new();
                 for effect in &path.effects {
@@ -361,8 +375,12 @@ impl<'listing> Program<'listing> {
                     match effect {
                         Effect::SetCell(cell, term) => {
                             last_set.insert((function, *cell), pc);
-                            let value = fact(term)
-                                .filter(|fact| matches!(fact, Fact::Decoder(_) | Fact::Text(_)));
+                            let value = fact(term).filter(|fact| {
+                                matches!(
+                                    fact,
+                                    Fact::Decoder(_) | Fact::BuiltinDecoder(_) | Fact::Text(_)
+                                )
+                            });
                             merge(&mut stored, (function, *cell), value);
                         }
                         Effect::Let(temporary, term) => {
@@ -417,6 +435,7 @@ impl<'listing> Program<'listing> {
                 Fact::Global
             }
             Term::Closure { pc, .. } => Fact::Closure(*pc),
+            Term::Global(name) if name == STRING_FACTORY => Fact::Factory,
             Term::Call {
                 callee,
                 this: None,
@@ -429,6 +448,16 @@ impl<'listing> Program<'listing> {
                 }
                 (Fact::Decoder(pc), [argument]) => match fact(argument)? {
                     Fact::Text(text) => Fact::Text(Text::Shared(self.decode(pc, &text)?)),
+                    _ => return None,
+                },
+                (Fact::Factory, [global, key]) => match (fact(global)?, fact(key)?) {
+                    (Fact::Global, Fact::Number(key)) if f64::from(key as u16) == key => {
+                        Fact::BuiltinDecoder(key as u16)
+                    }
+                    _ => return None,
+                },
+                (Fact::BuiltinDecoder(key), [argument]) => match fact(argument)? {
+                    Fact::Text(text) => Fact::Text(Text::Shared(decode_text(&text, key)?.into())),
                     _ => return None,
                 },
                 _ => return None,
@@ -498,11 +527,12 @@ impl<'listing> Program<'listing> {
         for (register, constant) in &self.fixed {
             frame.registers[*register as usize] = Some(constant.clone());
         }
-        frame.registers[self.argument as usize] = Some(argument);
+        let (first, result) = self.convention?;
+        frame.registers[first as usize] = Some(argument);
         let mut pc = closure.pc;
         let mut writes = Vec::new();
         for _ in 0..STEP_LIMIT {
-            let instruction = self.graph.nodes.get(&pc)?;
+            let instruction = self.listing.instructions.get(&pc)?;
             let path = match instruction.paths.as_slice() {
                 [path] if path.conditions.is_empty() => path,
                 paths => only(paths.iter().filter(|path| frame.takes(path) == Some(true)))?,
@@ -573,7 +603,7 @@ impl<'listing> Program<'listing> {
             }
             match path.exit {
                 Exit::Next { pc: next, .. } => pc = next,
-                Exit::Return => return frame.registers[self.result as usize].take(),
+                Exit::Return => return frame.registers[result as usize].take(),
                 Exit::Throw | Exit::Unfollowed { .. } => return None,
             }
         }
@@ -622,9 +652,16 @@ enum Fact<'listing> {
     Closure(u32),
     /// The decoder that the factory with this entry makes.
     Decoder(u32),
+    /// The machine's own decoder factory.
+    Factory,
+    /// The decoder the machine's factory makes with this key.
+    BuiltinDecoder(u16),
 }
 
 type Facts<'listing> = Registers<Fact<'listing>>;
+
+/// Facts on entry to each instruction, in the listing's order.
+type Incoming<'listing> = dataflow::Incoming<Fact<'listing>>;
 
 /// What a decoder returns for each text, if a string.
 type Decoded = HashMap<String, Option<Rc<str>>>;
@@ -672,7 +709,9 @@ impl<'listing> Fact<'listing> {
             Self::Number(_) => "number",
             Self::Text(_) => "string",
             Self::Global => "object",
-            Self::Closure(_) | Self::Decoder(_) => "function",
+            Self::Closure(_) | Self::Decoder(_) | Self::Factory | Self::BuiltinDecoder(_) => {
+                "function"
+            }
         }
     }
 
@@ -680,7 +719,9 @@ impl<'listing> Fact<'listing> {
     /// functions are unknown, as one factory makes a new decoder on each call.
     fn strictly_equals(&self, other: &Self) -> Option<bool> {
         match (self, other) {
-            (Self::Closure(_) | Self::Decoder(_), Self::Closure(_) | Self::Decoder(_)) => None,
+            (left, right) if left.type_name() == "function" && right.type_name() == "function" => {
+                None
+            }
             (Self::Number(left), Self::Number(right)) => Some(left == right),
             _ => Some(self == other),
         }
@@ -698,7 +739,8 @@ fn truth(fact: Option<Fact<'_>>) -> Option<bool> {
 /// Which function each instruction belongs to, which function creates each function, and what
 /// functions keep in cells.
 struct Scopes<'listing> {
-    owners: HashMap<u32, Option<u32>>,
+    /// The function each instruction belongs to, in the listing's order, unless several share it.
+    owners: Vec<Option<u32>>,
     parents: BTreeMap<u32, Option<u32>>,
     declared: BTreeSet<(u32, u32)>,
     /// What a function stores in a cell (see [`Program::stored`]).
@@ -710,7 +752,8 @@ struct Scopes<'listing> {
 }
 
 impl<'listing> Scopes<'listing> {
-    fn new(listing: &Listing, graph: &Graph) -> Self {
+    fn new(listing: &Listing) -> Self {
+        let instructions = &listing.instructions;
         let mut hidden: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
         for branch in &listing.hidden {
             hidden
@@ -719,25 +762,21 @@ impl<'listing> Scopes<'listing> {
                 .push(branch.target.pc);
         }
         // Walk each function's code without entering the functions it creates.
-        let mut owners = HashMap::default();
+        let mut owners = vec![None; instructions.len()];
+        let mut shared = vec![false; instructions.len()];
         for function in &listing.functions {
             let mut pending = vec![function.pc];
-            let mut seen = HashSet::default();
             while let Some(pc) = pending.pop() {
-                if !seen.insert(pc) {
-                    continue;
-                }
-                let Some(instruction) = graph.nodes.get(&pc) else {
+                let Some(place) = instructions.place(pc) else {
                     continue;
                 };
-                owners
-                    .entry(pc)
-                    .and_modify(|owner| {
-                        if *owner != Some(function.pc) {
-                            *owner = None;
-                        }
-                    })
-                    .or_insert(Some(function.pc));
+                match owners[place] {
+                    Some(owner) if owner == function.pc => continue,
+                    Some(_) => shared[place] = true,
+                    None => {}
+                }
+                owners[place] = Some(function.pc);
+                let instruction = instructions.at(place);
                 pending.extend(instruction.exits());
                 pending.extend(hidden.get(&pc).into_iter().flatten());
                 for effect in instruction.effects() {
@@ -751,12 +790,16 @@ impl<'listing> Scopes<'listing> {
                 }
             }
         }
+        for (owner, shared) in owners.iter_mut().zip(shared) {
+            if shared {
+                *owner = None
+            }
+        }
         let mut parents = BTreeMap::new();
         let mut declared = BTreeSet::new();
         let mut created = BTreeMap::new();
         let mut reads: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
-        for (&pc, instruction) in &listing.instructions {
-            let owner = owners.get(&pc).copied().flatten();
+        for (&owner, (&pc, instruction)) in owners.iter().zip(instructions) {
             for effect in instruction.effects() {
                 effect.visit_terms(&mut |term| match term {
                     Term::Cell(cell) => {
@@ -783,10 +826,6 @@ impl<'listing> Scopes<'listing> {
             created,
             reads,
         }
-    }
-
-    fn owner(&self, pc: u32) -> Option<u32> {
-        self.owners.get(&pc).copied().flatten()
     }
 
     /// Whether a function that reads `function`'s `cell` may run before `assigned`: one that
@@ -1008,6 +1047,15 @@ impl Evaluation<'_> {
                     (Term::Global(name), None) => {
                         return self.call_global(name, &self.values(arguments)?);
                     }
+                    (Term::Get(function, key), None)
+                        if key.string() == Some("apply")
+                            && let function @ Value::Builtin(_) = self.value(function)? =>
+                    {
+                        let [receiver, Value::Array(list)] = &self.values(arguments)?[..] else {
+                            return None;
+                        };
+                        return self.call(&function, receiver, &list.borrow());
+                    }
                     (Term::Get(object, key), None) => {
                         let object = self.value(object)?;
                         (get(&object, &self.value(key)?)?, object)
@@ -1029,6 +1077,7 @@ impl Evaluation<'_> {
                     }
                     UnaryOperator::LogicalNot => Value::Bool(!argument.truthy()),
                     UnaryOperator::UnaryNegation => Value::Number(-argument.number()?),
+                    UnaryOperator::BitwiseNot => Value::Number(js::bit_not(argument.number()?)),
                     _ => return None,
                 }
             }
@@ -1200,6 +1249,8 @@ fn binary(operator: BinaryOperator, left: &Value, right: &Value) -> Option<Value
             match operator {
                 Op::Subtraction => Value::Number(left - right),
                 Op::Multiplication => Value::Number(left * right),
+                Op::Division => Value::Number(left / right),
+                Op::Remainder => Value::Number(left % right),
                 Op::BitwiseXOR => Value::Number(js::bit_xor(left, right)),
                 Op::BitwiseOR => Value::Number(js::bit_or(left, right)),
                 Op::BitwiseAnd => Value::Number(js::bit_and(left, right)),

@@ -36,6 +36,19 @@ fn id_from_bytes(alphabet: &[u8], length: usize, bytes: impl IntoIterator<Item =
         .collect()
 }
 
+/// A random number below `limit`, or zero if `limit` is.
+pub(crate) fn below(limit: usize) -> usize {
+    let mut bytes = [0; 8];
+    getrandom::fill(&mut bytes).expect("drawing random bytes");
+    (u64::from_le_bytes(bytes) % limit.max(1) as u64) as usize
+}
+
+/// `milliseconds` made up to a quarter longer or shorter.
+pub(crate) fn vary(milliseconds: i64) -> i64 {
+    let spread = milliseconds / 4;
+    milliseconds - spread + below(2 * spread.unsigned_abs() as usize + 1) as i64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

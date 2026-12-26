@@ -14,7 +14,7 @@ use oxc::syntax::operator::BinaryOperator;
 
 use crate::js::{JsObject, JsValue, Options, Window, json};
 use crate::listing::fold::{Frame, Known};
-use crate::listing::query;
+use crate::listing::{Index, query};
 use crate::script::Source;
 use crate::vm::{Effect, Exit, Listing, Term};
 
@@ -55,8 +55,12 @@ pub struct Installed {
 
 /// Recovers values installed by the initial `program`, decoded from its program runner call.
 pub fn read(source: &Source, program: &[u8]) -> Result<Installed> {
-    let listing = source.disassemble(program)?;
-    let initialization = initialization(&listing);
+    Ok(read_listing(&source.disassemble(program)?))
+}
+
+/// Recovers values installed by the initial program with this `listing`.
+pub(crate) fn read_listing(listing: &Listing) -> Installed {
+    let initialization = initialization(listing);
     let mut frame: Frame<Held> = Frame::default();
     let mut objects: HashMap<u32, JsObject> = HashMap::new();
     let mut installed = Installed::default();
@@ -117,8 +121,8 @@ pub fn read(source: &Source, program: &[u8]) -> Result<Installed> {
             });
         }
     }
-    audit::read(&listing, &mut installed);
-    Ok(installed)
+    audit::read(listing, &mut installed);
+    installed
 }
 
 /// The value an assignment writes. Recognizes calls with one string constant, such as the key
@@ -191,9 +195,12 @@ fn number(frame: &Frame<Held>, term: &Term) -> Option<f64> {
 }
 
 /// Finds startup instructions reachable from the entry, the returned function called by the
-/// iframe, and their callees. Excludes exception handlers and callbacks that are installed
-/// without being called.
+/// iframe, and their callees. Excludes exception handlers, callbacks that are installed
+/// without being called, and what the program does without a `BroadcastChannel`, which every
+/// supported browser has: it counts the browser's other widgets over one, from zero, and
+/// otherwise reports that it cannot.
 fn initialization(listing: &Listing) -> BTreeSet<u32> {
+    let index = Index::new(listing);
     let returned = return_register(listing);
     let entry = listing.functions.first().map(|function| function.pc);
     let mut reached = BTreeSet::new();
@@ -206,8 +213,14 @@ fn initialization(listing: &Listing) -> BTreeSet<u32> {
         let entry_function = Some(function) == entry;
         let mut closures: HashMap<u8, u32> = HashMap::new();
         let unreached = |pc: u32| !reached.contains(&pc);
-        let walked = query::walk(listing, function, unreached, |_, instruction, pending| {
+        let walked = query::walk(listing, function, unreached, |pc, instruction, pending| {
+            let unsupported = |(condition, expected): &(Term, bool)| {
+                !expected && index.reads(pc, condition, "BroadcastChannel")
+            };
             for path in &instruction.paths {
+                if path.conditions.iter().any(unsupported) {
+                    continue;
+                }
                 for effect in &path.effects {
                     match effect {
                         Effect::Set(register, Term::Closure { pc, .. }) => {

@@ -21,6 +21,9 @@ use crate::vm::{Constant, Effect, Path, Term};
 /// Cell holding the input payload, later replaced with the output payload.
 pub(crate) const PAYLOAD_CELL: u32 = 1;
 
+/// The cell the program keeps the string pool its decoder reads in.
+pub(crate) const POOL_CELL: u32 = 3;
+
 /// The cell the program keeps its string decoder in.
 pub(crate) const DECODER_CELL: u32 = 4;
 

@@ -131,6 +131,7 @@ struct Reported {
     /// The first session's media observations.
     media: Option<Measurement>,
     intervals: Vec<Intervals>,
+    challenge_page_intervals: Vec<Intervals>,
     /// Loader timestamps from ordinary sites.
     timelines: Vec<Timeline>,
     /// Loader timestamps from challenge pages, whose orchestrator renders once its first
@@ -170,10 +171,7 @@ impl Reported {
         let mapping = prepared.mapping()?;
         let state = prepared.state()?;
         let fields = &prepared.program().payload_fields;
-        match state.intervals(fields, mapping.merged(), payload) {
-            Ok(intervals) => self.intervals.push(intervals),
-            Err(error) => problems.push(error.context("reading the first payload")),
-        }
+        let intervals = state.intervals(fields, mapping.merged(), payload);
         let mut message = JsObject::new();
         let mut implicit_render = None;
         for entry in &mapping.0 {
@@ -194,6 +192,11 @@ impl Reported {
         }
         // The orchestrator passes its page data only to widgets on challenge pages.
         let challenge_page = message.get("chlPageData").is_some_and(js::truthy);
+        match intervals {
+            Ok(intervals) if challenge_page => self.challenge_page_intervals.push(intervals),
+            Ok(intervals) => self.intervals.push(intervals),
+            Err(error) => problems.push(error.context("reading the first payload")),
+        }
         let times: ElapsedTimes = js::from_value(JsValue::Object(message))
             .context("the first payload lacks the loader's elapsed times")?;
         let implicit_render =
@@ -278,6 +281,18 @@ impl Reported {
     }
 
     fn fill(self, profile: &mut Value, notes: &mut Vec<String>) -> Result<()> {
+        // Profiles name these intervals only if they were measured.
+        let measured = median_intervals(&self.challenge_page_intervals);
+        if let (Some(measured), Some(sections)) = (measured, profile.as_object_mut()) {
+            sections.insert(
+                "challenge_page_intervals".to_owned(),
+                serde_json::to_value(measured)?,
+            );
+            notes.push(format!(
+                "challenge_page_intervals: medians of {} sessions",
+                self.challenge_page_intervals.len()
+            ));
+        }
         let mut filled = |pointer: &str, value: Option<Value>, source: &str| -> Result<()> {
             let name = pointer.trim_start_matches('/').replace('/', ".");
             match value {

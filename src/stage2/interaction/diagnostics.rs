@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::candidates;
 use crate::js::{JsObject, JsValue};
 use crate::listing::Index;
-use crate::vm::{Effect, Term};
+use crate::vm::{self, Effect, Term};
 
 /// Click diagnostic record keys and markers produced by the console helper and stack getter.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -17,8 +17,8 @@ pub struct Plan {
     pub stack: String,
     /// The opcode of the instruction that constructs the click's `new Error()`.
     pub construct: u8,
-    /// How many parameters the program's click callback takes.
-    pub callback_arity: usize,
+    /// Whether the program's click callback registers an exception handler.
+    pub guarded: bool,
     pub console: String,
     pub stack_untouched: String,
     pub stack_touched: String,
@@ -59,10 +59,15 @@ pub(super) fn recover(index: &Index<'_>) -> Result<Plan> {
         })
         .context("click has no new Error().stack record write")?;
     let stack = &stores[position];
-    let callback_arity = index
-        .entry_at_or_before(stack.pc)
-        .and_then(|entry| index.arity(entry))
+    let callback = index
+        .function_range(stack.pc)
         .context("the click's new Error() is in no closure of the program")?;
+    let mut guarded = false;
+    for (_, effect) in index.effects_in(callback) {
+        effect.visit_terms(&mut |term| {
+            guarded |= matches!(term, Term::Array(frame) if vm::catch_frame(frame).is_some());
+        });
+    }
     let console = stores
         .get(position + 1)
         .context("click has no console marker write")?;
@@ -126,7 +131,7 @@ pub(super) fn recover(index: &Index<'_>) -> Result<Plan> {
     Ok(Plan {
         stack: stack.key.clone(),
         construct,
-        callback_arity,
+        guarded,
         console: console.key.clone(),
         programmatic: programmatic.key.clone(),
         stack_untouched: untouched,

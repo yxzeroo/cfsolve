@@ -10,6 +10,7 @@ use oxc::ast::ast::{
 use oxc::ast_visit::{Visit, walk};
 use oxc::semantic::Scoping;
 use oxc::syntax::operator::AssignmentOperator;
+use oxc::syntax::reference::ReferenceId;
 use oxc::syntax::scope::ScopeFlags;
 
 use super::Id;
@@ -23,16 +24,49 @@ use crate::deobfuscate::{HashMap, HashSet, ast};
 /// helpers may use parameter slots whose incoming values are never read.
 #[derive(Default)]
 pub(in crate::deobfuscate) struct Bindings {
-    writes: HashMap<Id, usize>,
+    writes: Table<u32>,
     /// Counted from reference flags, including the object read in `binding.property`.
-    reads: HashMap<Id, usize>,
+    reads: Table<u32>,
     /// The source of each plain copy assignment `target = source`.
-    copies: HashMap<Id, Id>,
+    copies: Table<Option<Id>>,
+    /// The sources of the copies that are their target's only write.
+    copied: HashSet<Id>,
     /// Function and arrow parameters, including bindings inside destructuring patterns.
-    parameters: HashSet<Id>,
+    parameters: Table<bool>,
     /// Parameters of functions that use `arguments`. In sloppy mode, `arguments[i]` can observe
     /// parameter writes, so passes must preserve those stores and parameter bindings.
-    mapped: HashSet<Id>,
+    mapped: Table<bool>,
+}
+
+/// A value per binding, the default where none was set. The counts are collected anew after every
+/// change, so locals are indexed by their symbol instead of hashed.
+#[derive(Default)]
+struct Table<V> {
+    locals: Vec<V>,
+    globals: HashMap<ReferenceId, V>,
+}
+
+impl<V: Copy + Default> Table<V> {
+    fn get(&self, id: &Id) -> V {
+        let value = match id {
+            Id::Local(symbol) => self.locals.get(symbol.index()),
+            Id::Global(reference) => self.globals.get(reference),
+        };
+        value.copied().unwrap_or_default()
+    }
+
+    fn slot(&mut self, id: Id) -> &mut V {
+        match id {
+            Id::Local(symbol) => {
+                let index = symbol.index();
+                if index >= self.locals.len() {
+                    self.locals.resize(index + 1, V::default());
+                }
+                &mut self.locals[index]
+            }
+            Id::Global(reference) => self.globals.entry(reference).or_default(),
+        }
+    }
 }
 
 impl Bindings {
@@ -43,15 +77,15 @@ impl Bindings {
             arguments: false,
         };
         collect.visit_program(program);
-        collect.bindings
+        collect.finish()
     }
 
     pub(in crate::deobfuscate) fn write_count(&self, id: &Id) -> usize {
-        self.writes.get(id).copied().unwrap_or(0)
+        self.writes.get(id) as usize
     }
 
     pub(in crate::deobfuscate) fn references(&self, id: &Id) -> usize {
-        self.reads.get(id).copied().unwrap_or(0)
+        self.reads.get(id) as usize
     }
 
     pub(in crate::deobfuscate) fn is_written_once(&self, id: &Id) -> bool {
@@ -65,30 +99,28 @@ impl Bindings {
     }
 
     pub(in crate::deobfuscate) fn is_parameter(&self, id: &Id) -> bool {
-        self.parameters.contains(id)
+        self.parameters.get(id)
     }
 
     pub(in crate::deobfuscate) fn is_mapped_parameter(&self, id: &Id) -> bool {
-        self.mapped.contains(id)
+        self.mapped.get(id)
     }
 
     /// Returns the source of a plain copy assignment if it is the binding's only write.
-    pub(in crate::deobfuscate) fn copy_source(&self, id: &Id) -> Option<&Id> {
+    pub(in crate::deobfuscate) fn copy_source(&self, id: &Id) -> Option<Id> {
         self.copies.get(id).filter(|_| self.is_written_once(id))
     }
 
     /// Checks whether another single-write binding copies this binding's value.
     pub(in crate::deobfuscate) fn is_copied(&self, id: &Id) -> bool {
-        self.copies
-            .iter()
-            .any(|(alias, source)| source == id && self.is_written_once(alias))
+        self.copied.contains(id)
     }
 
     /// Follows single-write copies to their original binding, stopping at cycles.
     pub(in crate::deobfuscate) fn root(&self, id: &Id) -> Id {
         let mut id = *id;
         let mut seen = HashSet::default();
-        while let Some(&next) = self.copy_source(&id) {
+        while let Some(next) = self.copy_source(&id) {
             if !seen.insert(id) {
                 break;
             }
@@ -107,13 +139,25 @@ struct Collect<'s> {
 
 impl Collect<'_> {
     fn write(&mut self, id: Id, value: Option<&Expression<'_>>) {
-        *self.bindings.writes.entry(id).or_default() += 1;
+        *self.bindings.writes.slot(id) += 1;
         let source = value
             .and_then(Expression::get_identifier_reference)
             .and_then(|reference| Id::of(reference, self.scoping));
         if let Some(source) = source {
-            self.bindings.copies.insert(id, source);
+            *self.bindings.copies.slot(id) = Some(source);
         }
+    }
+
+    fn finish(self) -> Bindings {
+        let mut bindings = self.bindings;
+        let copies = &bindings.copies;
+        let locals = copies.locals.iter().zip(&bindings.writes.locals);
+        let locals = locals.filter_map(|(source, writes)| source.filter(|_| *writes == 1));
+        let globals = copies.globals.iter().filter_map(|(alias, source)| {
+            source.filter(|_| bindings.writes.globals.get(alias) == Some(&1))
+        });
+        bindings.copied = locals.chain(globals).collect();
+        bindings
     }
 
     fn write_pattern(&mut self, pattern: &BindingPattern<'_>) {
@@ -149,7 +193,7 @@ impl<'a> Visit<'a> for Collect<'_> {
         if let Some(id) = Id::of(reference, self.scoping) {
             let reference_id = reference.reference_id.get().expect("resolved reference");
             if self.scoping.get_reference(reference_id).is_read() {
-                *self.bindings.reads.entry(id).or_default() += 1
+                *self.bindings.reads.slot(id) += 1
             }
         }
     }
@@ -206,7 +250,9 @@ impl<'a> Visit<'a> for Collect<'_> {
         walk::walk_function(self, function, flags);
         if mem::replace(&mut self.arguments, outer) {
             for parameter in &function.params.items {
-                self.bindings.mapped.extend(pattern_ids(&parameter.pattern));
+                for id in pattern_ids(&parameter.pattern) {
+                    *self.bindings.mapped.slot(id) = true
+                }
             }
         }
     }
@@ -222,7 +268,9 @@ impl<'a> Visit<'a> for Collect<'_> {
 
     fn visit_formal_parameters(&mut self, parameters: &FormalParameters<'a>) {
         for pattern in parameters.iter_bindings() {
-            self.bindings.parameters.extend(pattern_ids(pattern));
+            for id in pattern_ids(pattern) {
+                *self.bindings.parameters.slot(id) = true
+            }
         }
         walk::walk_formal_parameters(self, parameters)
     }
@@ -243,7 +291,7 @@ mod tests {
                 return once.x + escaped.y + m.z + m[\"w\"] + mutated.x + { param };
             }",
             |_, analysis, id| {
-                let bindings = &analysis.bindings;
+                let bindings = &analysis.bindings();
                 assert!(bindings.is_written_once(&id("once")));
                 assert!(!bindings.is_written_once(&id("twice")));
                 assert!(bindings.is_written_once(&id("escaped")));
@@ -262,9 +310,9 @@ mod tests {
         testing::check(
             "function f(a,b,c){a+=b;c=1;for([c] of list){}}",
             |_, analysis, id| {
-                assert_eq!(analysis.bindings.copy_source(&id("a")), None);
-                assert_eq!(analysis.bindings.write_count(&id("a")), 1);
-                assert_eq!(analysis.bindings.write_count(&id("c")), 2);
+                assert_eq!(analysis.bindings().copy_source(&id("a")), None);
+                assert_eq!(analysis.bindings().write_count(&id("a")), 1);
+                assert_eq!(analysis.bindings().write_count(&id("c")), 2);
             },
         );
     }
@@ -279,7 +327,7 @@ mod tests {
                 return late;
             }",
             |_, analysis, id| {
-                let bindings = &analysis.bindings;
+                let bindings = &analysis.bindings();
                 assert_eq!(bindings.root(&id("q")), id("h"));
                 assert_eq!(bindings.root(&id("late")), id("d"));
                 assert_eq!(bindings.root(&id("mixed")), id("mixed"));
@@ -289,7 +337,7 @@ mod tests {
             "function f(a, [b]) { return () => arguments[0]; }
              function g(c) { return function () { return arguments; }; }",
             |_, analysis, id| {
-                let bindings = &analysis.bindings;
+                let bindings = &analysis.bindings();
                 assert!(bindings.is_mapped_parameter(&id("a")));
                 assert!(bindings.is_mapped_parameter(&id("b")));
                 assert!(!bindings.is_mapped_parameter(&id("c")));

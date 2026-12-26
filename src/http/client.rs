@@ -1,6 +1,7 @@
 //! Browser HTTP transport, ordered request headers, and stream weights.
 
 use std::collections::BTreeMap;
+use std::env;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use wreq::http2::{StreamDependency, StreamId};
 use wreq::redirect::Policy;
 use wreq::tls::trust::CertStore;
 use wreq::ws::{WebSocket, WebSocketRequestBuilder};
-use wreq::{Client, Proxy, RequestBuilder, Response};
+use wreq::{Client, ConnectOnly, Proxy, RequestBuilder, Response};
 #[cfg(feature = "internals")]
 use wreq::{Method, StatusCode};
 use wreq_util::{Emulation, Platform, Profile};
@@ -27,14 +28,26 @@ use crate::engine::Engine;
 
 /// HTTP client configured from the browser fingerprint. Shared by all session requests to
 /// preserve cookies and transport settings.
+#[derive(Clone)]
 pub struct BrowserClient {
     pub(super) http: Client,
+    /// Trusts no certificate, for servers whose certificate the browser refuses.
+    pub(super) refusing: Client,
     /// The cookies the browser holds, `cf_clearance` among them once a challenge page clears.
     pub(super) jar: Arc<Jar>,
     /// User agent and client hints from the profile, overridden by `transport.headers`.
     pub(super) own: HeaderMap,
     pub(super) requests: Requests,
     pub(super) engine: Engine,
+    /// Whether requests leave from this machine's own address.
+    pub(super) direct: bool,
+}
+
+/// Whether the environment names a proxy, which clients use unless given another.
+fn environment_proxy() -> bool {
+    ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .any(|name| env::var_os(name).is_some_and(|proxy| !proxy.is_empty()))
 }
 
 /// Browser request settings beyond the transport profile, which vary by browser version.
@@ -108,26 +121,58 @@ impl BrowserClient {
         }
         requests.headers.check_own(&own)?;
         let jar = Arc::new(Jar::default());
-        let mut builder = Client::builder()
-            .emulation(emulation)
-            .default_headers(headers)
-            .cookie_provider(Arc::clone(&jar))
-            .redirect(Policy::limited(5))
-            .timeout(Duration::from_secs(30));
-        if let Some(proxy) = proxy {
-            builder = builder.proxy(Proxy::all(proxy)?);
-        }
-        if let Some(pem) = trusted_root {
-            let store = CertStore::from_pem_certs([pem]).context("reading the trusted root")?;
-            builder = builder.tls_cert_store(store);
-        }
+        let trusted = trusted_root
+            .map(|pem| CertStore::from_pem_certs([pem]))
+            .transpose()
+            .context("reading the trusted root")?;
+        let proxy = proxy.map(Proxy::all).transpose()?;
+        let direct = proxy.is_none() && !environment_proxy();
+        let connections = |trusted: Option<&CertStore>| -> Result<Client> {
+            let mut builder = Client::builder()
+                .emulation(emulation.clone())
+                .default_headers(headers.clone())
+                .cookie_provider(Arc::clone(&jar))
+                .redirect(Policy::limited(5))
+                .timeout(Duration::from_secs(30));
+            if let Some(proxy) = &proxy {
+                builder = builder.proxy(proxy.clone());
+            }
+            if let Some(store) = trusted {
+                builder = builder.tls_cert_store(store.clone());
+            }
+            Ok(builder.build()?)
+        };
         Ok(Self {
-            http: builder.build()?,
+            http: connections(trusted.as_ref())?,
+            refusing: connections(Some(&CertStore::builder().build()?))?,
             jar,
             own,
             requests,
             engine,
+            direct,
         })
+    }
+
+    /// Connects to `url` and refuses its certificate, so that no request is sent.
+    pub(crate) async fn refuse(&self, url: &Url) {
+        // The refusal is the expected error.
+        let _ = self.refusing.get(url.as_str()).send().await;
+    }
+
+    /// Opens a connection to the server of `url` for later requests, without sending any.
+    pub(crate) async fn connect(&self, url: &Url) {
+        if let Ok(mut request) = self.http.get(url.as_str()).build() {
+            request.extensions_mut().insert(ConnectOnly);
+            // It always fails, because it is never sent. If no connection could be opened either,
+            // the request that needs one reports that.
+            let _ = self.http.execute(request).await;
+        }
+    }
+
+    /// Whether requests reach servers without a proxy.
+    #[must_use]
+    pub(crate) fn is_direct(&self) -> bool {
+        self.direct
     }
 
     #[must_use]
@@ -155,6 +200,8 @@ impl BrowserClient {
             own: HeaderMap::new(),
             requests: Requests::from_profile(include_str!("../../profiles/safari-26-ios.json")),
             engine: Engine::WebKit,
+            refusing: Client::new(),
+            direct: false,
         }
     }
 

@@ -1,20 +1,24 @@
 //! Refreshes recorded ICE connection state while preserving its format and timing.
 //!
-//! Reports recorded host candidates only, matching a network that blocks UDP to STUN servers.
+//! Reports the recorded host candidates, and for each the server-reflexive candidate this
+//! machine's own network gives it, if a STUN server answered.
 //!
 //! The probe reuses a connection opened earlier. Chrome's recorded startup connection shares
 //! one mDNS name among host candidates; WebKit's uses a separate name for each. Keeps candidate
-//! lines, timing offsets, shared names and foundations, and offer codec and attribute order.
-//! Generates a fresh session ID, credentials, certificate fingerprint, mDNS names, foundations,
-//! and host ports.
+//! lines, the time between them, shared names and foundations, and offer codec and attribute order.
+//! Generates a fresh session ID, credentials, certificate fingerprint, mDNS names and
+//! foundations. Ports are those of real sockets, if the caller opened any.
 
 use std::collections::HashMap;
+use std::net::SocketAddrV4;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 
 use super::media::{self, Candidate, Measurement};
 use crate::js::{JsValue, json};
-use crate::{performance_clock, random_id};
+use crate::performance_clock;
+use crate::random_id::{self, below};
 
 /// ICE credentials draw from the ice-char set (RFC 8839).
 const ICE_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -26,6 +30,26 @@ fn tokens(line: &str) -> Vec<String> {
 /// Whether the candidate `line` has type `host` rather than, say, `srflx` (server-reflexive).
 pub(crate) fn is_host(line: &str) -> bool {
     line.split(' ').nth(7) == Some("host")
+}
+
+/// A socket opened for a host candidate.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Gathered {
+    pub port: u16,
+    /// Its address outside the network, and how long finding it took.
+    pub mapped: Option<(SocketAddrV4, Duration)>,
+}
+
+/// How many host candidates `media` reports.
+pub(crate) fn hosts(media: &Measurement) -> usize {
+    let Measurement::Observed { snapshot, .. } = media else {
+        return 0;
+    };
+    let candidates = &snapshot.connection.published_candidates;
+    let lines = candidates
+        .iter()
+        .filter_map(|candidate| candidate.candidate.as_str());
+    lines.filter(|line| is_host(line)).count()
 }
 
 /// Session identity shared by candidates and SDP.
@@ -82,8 +106,16 @@ impl Identity {
 
 /// Replaces `previous`'s connection state with a fresh one, keeping its capabilities and timing.
 /// Candidates that shared an mDNS name or a foundation in the recording share the fresh one.
-/// Candidates other than host candidates are left out.
-pub(crate) fn refresh(previous: Measurement) -> Result<Measurement> {
+/// The recording's candidates other than host candidates are left out; those of `gathered`, the
+/// sockets opened for the host candidates, take their place.
+///
+/// The iframe opens the connection right after it sends its first payload, at `sent_ms`, so the
+/// host candidates follow that.
+pub(crate) fn refresh(
+    previous: Measurement,
+    gathered: &[Gathered],
+    sent_ms: i64,
+) -> Result<Measurement> {
     let Measurement::Observed {
         preparation,
         snapshot: mut recorded,
@@ -105,6 +137,12 @@ pub(crate) fn refresh(previous: Measurement) -> Result<Measurement> {
     let mut names: HashMap<String, String> = HashMap::new();
     let mut foundations: HashMap<String, u32> = HashMap::new();
     let mut candidates = Vec::new();
+    let mut sockets = gathered.iter();
+    let opened_ms = sent_ms + 5 + below(7) as i64;
+    let mut first_recorded = None;
+    // Chrome's sockets for one interface take every second port.
+    let mut ports: HashMap<String, u16> = HashMap::new();
+    let mut reflexive_foundations: HashMap<u32, u32> = HashMap::new();
     for recorded_candidate in &connection.published_candidates {
         let line = recorded_candidate
             .candidate
@@ -120,13 +158,40 @@ pub(crate) fn refresh(previous: Measurement) -> Result<Measurement> {
         let foundation = *foundations
             .entry(tokens[0].clone())
             .or_insert_with(|| u32::from_le_bytes(random()));
-        let candidate = identity.candidate(&tokens, foundation, name, port());
-        let offset = media::delta(recorded_candidate.observed_ms, recorded_started_ms)?;
+        let socket = sockets.next();
+        let port = socket.map_or_else(
+            || {
+                ports
+                    .get(name)
+                    .map_or_else(port, |port| port.wrapping_add(2) | 0x8000)
+            },
+            |socket| socket.port,
+        );
+        ports.insert(name.clone(), port);
+        let candidate = identity.candidate(&tokens, foundation, name, port);
+        let first_recorded = *first_recorded.get_or_insert(recorded_candidate.observed_ms);
+        let offset = media::delta(recorded_candidate.observed_ms, first_recorded)?;
         candidates.push(Candidate {
             candidate: json!(candidate),
-            observed_ms: started_ms + offset,
+            observed_ms: opened_ms + offset,
         });
+        if let Some((address, took)) = socket.and_then(|socket| socket.mapped) {
+            let foundation = *reflexive_foundations
+                .entry(foundation)
+                .or_insert_with(|| u32::from_le_bytes(random()));
+            let line = identity.candidate(
+                &reflexive(&tokens)?,
+                foundation,
+                &address.ip().to_string(),
+                address.port(),
+            );
+            candidates.push(Candidate {
+                candidate: json!(line),
+                observed_ms: opened_ms + offset + i64::try_from(took.as_millis())?,
+            });
+        }
     }
+    candidates.sort_by_key(|candidate| candidate.observed_ms);
     connection.sdp = Some(json!(offer));
     connection.published_candidates = candidates;
     recorded.finished_ms = started_ms + media::delta(recorded.finished_ms, recorded_started_ms)?;
@@ -135,6 +200,19 @@ pub(crate) fn refresh(previous: Measurement) -> Result<Measurement> {
         preparation,
         snapshot: recorded,
     })
+}
+
+/// The tokens of a server-reflexive candidate on the socket of the `host` candidate. Its base
+/// address is hidden, as the host's is behind an mDNS name.
+fn reflexive(host: &[String]) -> Result<Vec<String>> {
+    /// How much less a server-reflexive candidate is preferred: 126 against 100, in the top byte.
+    const PREFERENCE: u32 = (126 - 100) << 24;
+    let priority: u32 = host[3].parse().context("a candidate has no priority")?;
+    let mut tokens = host.to_vec();
+    tokens[3] = priority.saturating_sub(PREFERENCE).to_string();
+    let hidden = ["srflx", "raddr", "0.0.0.0", "rport", "0"];
+    tokens.splice(7..8, hidden.map(str::to_owned));
+    Ok(tokens)
 }
 
 /// An ephemeral port for a host candidate's socket.
@@ -207,8 +285,11 @@ mod tests {
         assert!(offer.ends_with("\r\n"));
     }
 
+    /// When the first payload was sent.
+    const SENT_MS: i64 = 5000;
+
     /// A refreshed connection with candidate arrival times relative to its start.
-    fn refreshed(candidates: &[(&str, i64)]) -> Measurement {
+    fn refreshed(candidates: &[(&str, i64)], gathered: &[Gathered]) -> Measurement {
         let candidates: Vec<JsValue> = candidates
             .iter()
             .map(|&(candidate, offset)| json!({"candidate": candidate, "observed_ms": 1000 + offset}))
@@ -223,7 +304,7 @@ mod tests {
             }
         }))
         .unwrap();
-        refresh(recorded).unwrap()
+        refresh(recorded, gathered, SENT_MS).unwrap()
     }
 
     /// The fresh snapshot, and the tokens of each candidate it published.
@@ -238,15 +319,17 @@ mod tests {
 
     #[test]
     fn refreshing_keeps_only_host_candidates_and_their_timing() {
-        let measured = refreshed(&[(HOST, -100), (REFLEXIVE, -84), (OTHER_HOST, -83)]);
+        let measured = refreshed(&[(HOST, -100), (REFLEXIVE, -84), (OTHER_HOST, -83)], &[]);
         let (snapshot, lines) = published(&measured);
         let offsets: Vec<i64> = snapshot
             .connection
             .published_candidates
             .iter()
-            .map(|candidate| candidate.observed_ms - snapshot.started_ms)
+            .map(|candidate| candidate.observed_ms - SENT_MS)
             .collect();
-        assert_eq!(offsets, [-100, -83]);
+        // The connection opens within milliseconds of the first payload.
+        assert!((5..12).contains(&offsets[0]), "{offsets:?}");
+        assert_eq!(offsets[1] - offsets[0], 17);
         assert_eq!(snapshot.finished_ms - snapshot.started_ms, 154);
         for tokens in &lines {
             assert!(tokens[7] == "host" && tokens[4].ends_with(".local"));
@@ -258,7 +341,7 @@ mod tests {
 
     #[test]
     fn candidates_that_shared_a_name_and_foundation_still_do() {
-        let measured = refreshed(&[(HOST, -398), (HOST, -396), (HOST, -396)]);
+        let measured = refreshed(&[(HOST, -398), (HOST, -396), (HOST, -396)], &[]);
         let (_, lines) = published(&measured);
         let names: HashSet<&str> = lines.iter().map(|tokens| tokens[4].as_str()).collect();
         let foundations: HashSet<&str> = lines.iter().map(|tokens| tokens[0].as_str()).collect();
@@ -272,5 +355,35 @@ mod tests {
         assert_eq!(name.len(), 36);
         assert_eq!(&name[14..15], "4");
         assert!("89ab".contains(&name[19..20]));
+    }
+
+    #[test]
+    fn sockets_supply_ports_and_reflexive_candidates() {
+        let mapped = "192.0.2.7:40001".parse().unwrap();
+        let sockets = [
+            Gathered {
+                port: 53890,
+                mapped: Some((mapped, Duration::from_millis(90))),
+            },
+            Gathered {
+                port: 53892,
+                mapped: None,
+            },
+        ];
+        let measured = refreshed(&[(HOST, -398), (HOST, -396)], &sockets);
+        let (snapshot, lines) = published(&measured);
+        let kinds: Vec<[&str; 2]> = lines.iter().map(|line| [&*line[7], &*line[5]]).collect();
+        assert_eq!(
+            kinds,
+            [["host", "53890"], ["host", "53892"], ["srflx", "40001"]]
+        );
+        let reflexive = &lines[2];
+        assert_eq!(reflexive[3..5], ["1677729535", "192.0.2.7"]);
+        assert_eq!(reflexive[8..12], ["raddr", "0.0.0.0", "rport", "0"]);
+        assert_eq!(reflexive.len(), tokens(REFLEXIVE).len());
+        assert_ne!(reflexive[0], lines[0][0]);
+        // It arrives once the server answered its host candidate's socket.
+        let arrived = |index: usize| snapshot.connection.published_candidates[index].observed_ms;
+        assert_eq!(arrived(2) - arrived(0), 90);
     }
 }

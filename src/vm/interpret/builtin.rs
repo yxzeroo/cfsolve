@@ -9,7 +9,7 @@ use super::semantics;
 use crate::js;
 use crate::vm::convert;
 use crate::vm::output::{Constant, Term};
-use crate::vm::value::{Callable, JsString, Value};
+use crate::vm::value::{Callable, Elements, JsString, Value, View};
 
 /// Defines builtins and global paths in one list. [`Builtin::path`] maps builtins to paths;
 /// [`member`] resolves paths to builtins.
@@ -41,6 +41,8 @@ builtins! {
     Slice => "Array.prototype.slice",
     Push => "Array.prototype.push",
     Pop => "Array.prototype.pop",
+    Sort => "Array.prototype.sort",
+    Concat => "Array.prototype.concat",
     IsArray => "Array.isArray",
     CharCodeAt => "String.prototype.charCodeAt",
     Repeat => "String.prototype.repeat",
@@ -71,9 +73,56 @@ builtins! {
     MapSet => "Map.prototype.set",
     MapHas => "Map.prototype.has",
     MapDelete => "Map.prototype.delete",
-    /// Typed arrays are modeled as empty objects because the script only uses them to cache values
-    /// it can recompute.
+    ArrayBuffer => "ArrayBuffer",
+    Uint8Array => "Uint8Array",
+    Uint16Array => "Uint16Array",
     Int32Array => "Int32Array",
+    Uint32Array => "Uint32Array",
+    Float64Array => "Float64Array",
+    /// Conversions, called as functions.
+    Number => "Number",
+    String => "String",
+    Split => "String.prototype.split",
+    Atob => "atob",
+    JsonParse => "JSON.parse",
+    ReflectSet => "Reflect.set",
+    DefineProperty => "Reflect.defineProperty",
+    Freeze => "Object.freeze",
+    SetPrototypeOf => "Object.setPrototypeOf",
+    /// An operation of the sandbox the VM runs its program in (see [`SANDBOX`]).
+    Sandbox => "<sandbox>.operation",
+    /// The sandbox's property read.
+    SandboxGet => "<sandbox>.get",
+    /// The sandbox's binary writer, which programs serialize payloads with. Calls are recorded
+    /// under these names.
+    WriterReset => "writer.reset",
+    WriterWrite => "writer.write",
+    WriterValue => "writer.value",
+    WriterFinish => "writer.finish",
+    WriterEncode => "writer.encode",
+    WriterCopy => "writer.copy",
+    /// The sandbox's operations creating the program's array and object literals.
+    NewArray => "<sandbox>.array",
+    NewObject => "<sandbox>.object",
+}
+
+/// The path of the sandbox object, whose numbered operations convert values between the page and
+/// a sandboxed realm and track who may use them. The interpreter models a machine whose values
+/// are all its own, so they pass through unchanged.
+pub(crate) const SANDBOX: &str = "<sandbox>";
+
+/// The sandbox's operation `number`, if the program's results depend on it.
+pub(super) fn sandbox_operation(number: u32) -> Option<Builtin> {
+    Some(match number {
+        5 => Builtin::SandboxGet,
+        34 => Builtin::WriterReset,
+        35 => Builtin::WriterWrite,
+        36 => Builtin::WriterValue,
+        37 => Builtin::WriterFinish,
+        41 => Builtin::WriterEncode,
+        42 => Builtin::WriterCopy,
+        _ => return None,
+    })
 }
 
 impl<'ast> Run<'ast, '_> {
@@ -230,6 +279,54 @@ impl<'ast> Run<'ast, '_> {
                     None => symbolic(self, global()),
                 }
             }
+            Builtin::Concat => {
+                let Value::Array(elements) = &this else {
+                    return self.apply(Value::symbolic(global()), this, arguments);
+                };
+                let mut joined = elements.borrow().clone();
+                for argument in arguments {
+                    match argument {
+                        Value::Array(elements) => joined.extend(elements.borrow().iter().cloned()),
+                        // Whether an unknown value is an array decides how it is added.
+                        value if value.is_symbolic() => {
+                            return Err(Stop::unsupported("joining an unknown array"));
+                        }
+                        value => joined.push(value),
+                    }
+                }
+                Ok(Value::array(joined))
+            }
+            Builtin::Sort => {
+                let Value::Array(elements) = &this else {
+                    return self.apply(Value::symbolic(global()), this, arguments);
+                };
+                let compare = match argument(0) {
+                    compare @ Value::Function(_) => compare,
+                    _ => return Err(Stop::unsupported("sorting without a comparison")),
+                };
+                self.writable(&this)?;
+                let mut sorted: Vec<Value<'ast>> = Vec::new();
+                let unsorted = elements.borrow().clone();
+                // Insertion sort is stable, as JavaScript's sort is.
+                for element in unsorted {
+                    let mut at = sorted.len();
+                    while at > 0 {
+                        let pair = vec![sorted[at - 1].clone(), element.clone()];
+                        let order = self.apply(compare.clone(), Value::Undefined, pair)?;
+                        let order = order
+                            .number()
+                            .ok_or_else(|| Stop::unsupported("sorting unknown elements"))?;
+                        if order > 0.0 {
+                            at -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    sorted.insert(at, element);
+                }
+                *elements.borrow_mut() = sorted;
+                Ok(this.clone())
+            }
             Builtin::IsArray => match argument(0) {
                 Value::Array(_) => Ok(Value::Bool(true)),
                 value if value.is_symbolic() => symbolic(self, global()),
@@ -310,7 +407,87 @@ impl<'ast> Run<'ast, '_> {
                 Ok(Value::array(mapped))
             }
             Builtin::Symbol => Ok(Value::Symbol(Rc::new(()))),
-            Builtin::Int32Array => Ok(Value::Object(Rc::default())),
+            Builtin::ArrayBuffer => {
+                let length = argument(0).number().and_then(convert::length);
+                let length = length.ok_or_else(|| Stop::unsupported("a buffer of unknown size"))?;
+                Ok(Value::Buffer(Rc::new(RefCell::new(vec![0; length]))))
+            }
+            Builtin::Uint8Array => view(Elements::Uint8, &argument(0)),
+            Builtin::Uint16Array => view(Elements::Uint16, &argument(0)),
+            Builtin::Int32Array => view(Elements::Int32, &argument(0)),
+            Builtin::Uint32Array => view(Elements::Uint32, &argument(0)),
+            Builtin::Float64Array => view(Elements::Float64, &argument(0)),
+            Builtin::Number | Builtin::String if registers_decide => symbolic(self, global()),
+            Builtin::Number => match arguments.first() {
+                None => Ok(Value::Number(0.0)),
+                Some(value) => value
+                    .number()
+                    .map(Value::Number)
+                    .ok_or_else(|| Stop::unsupported(&format!("the number of {}", value.expr()))),
+            },
+            Builtin::String => match arguments.first() {
+                None => Ok(Value::string("")),
+                Some(value) => text_units(value).map(Value::String),
+            },
+            Builtin::Split => {
+                let (Value::String(string), Value::String(separator), None) =
+                    (&this, argument(0), arguments.get(1))
+                else {
+                    let split = Term::Const(Constant::String("split".into()));
+                    return symbolic(self, Term::Get(Box::new(this.expr()), Box::new(split)));
+                };
+                Ok(Value::array(split(string.units(), separator.units())))
+            }
+            Builtin::Atob => {
+                let Some(text) = semantics::text(&argument(0)).and_then(|text| text.text()) else {
+                    return symbolic(self, global());
+                };
+                let decoded = decode_base64(&text)
+                    .ok_or_else(|| Stop::throw(Value::string("InvalidCharacterError")))?;
+                Ok(Value::String(decoded.into_iter().map(u16::from).collect()))
+            }
+            Builtin::JsonParse => {
+                let Value::String(text) = argument(0) else {
+                    return symbolic(self, global());
+                };
+                let text = text
+                    .text()
+                    .ok_or_else(|| Stop::unsupported("JSON text with a lone surrogate"))?;
+                serde_json::from_str(&text)
+                    .map(json)
+                    .map_err(|_| Stop::throw(Value::string("SyntaxError: invalid JSON")))
+            }
+            Builtin::ReflectSet => {
+                let key = Key::from(argument(1));
+                self.set(&argument(0), &key, argument(2))?;
+                Ok(Value::Bool(true))
+            }
+            // Properties such as a function's `length` are not modeled.
+            Builtin::DefineProperty => match argument(0) {
+                Value::Function(_) => Ok(Value::Bool(true)),
+                _ => symbolic(self, global()),
+            },
+            Builtin::Freeze | Builtin::SetPrototypeOf => match argument(0) {
+                object if object.is_symbolic() => symbolic(self, global()),
+                object => Ok(object),
+            },
+            Builtin::SandboxGet => self.get(&argument(0), &Key::from(argument(1))),
+            Builtin::WriterReset
+            | Builtin::WriterWrite
+            | Builtin::WriterValue
+            | Builtin::WriterFinish
+            | Builtin::WriterEncode
+            | Builtin::WriterCopy => symbolic(self, global()),
+            Builtin::NewArray => Ok(Value::array(Vec::new())),
+            Builtin::NewObject => Ok(Value::Object(Rc::default())),
+            // `wrap(value, true)` returns a value the program receives; every other operation
+            // only checks or records something about the sandbox.
+            Builtin::Sandbox => Ok(match &arguments[..] {
+                [value, Value::Bool(true), ..] => value.clone(),
+                // `wrap(value)`, whose result only the writer's state register keeps.
+                [value @ Value::Symbolic(_)] => value.clone(),
+                _ => Value::Undefined,
+            }),
             Builtin::Set => match argument(0) {
                 Value::Undefined | Value::Null => Ok(Value::Set(Rc::default())),
                 Value::Array(elements) => {
@@ -418,6 +595,91 @@ impl<'ast> Run<'ast, '_> {
             })),
         }
     }
+}
+
+/// A new typed array from its constructor's argument.
+fn view<'a>(elements: Elements, source: &Value<'a>) -> Evaluation<'a, Value<'a>> {
+    let numbers = match source {
+        Value::Buffer(buffer) => {
+            let buffer = buffer.clone();
+            return Ok(Value::View(Rc::new(View { elements, buffer })));
+        }
+        Value::Undefined => Vec::new(),
+        Value::Array(numbers) => numbers.borrow().iter().map(Value::number).collect(),
+        Value::View(view) => (0..view.len()).map(|index| view.get(index)).collect(),
+        length => match length.number().and_then(convert::length) {
+            Some(length) => vec![Some(0.0); length],
+            None => {
+                let length = length.expr();
+                return Err(Stop::unsupported(&format!("a typed array of {length}")));
+            }
+        },
+    };
+    let buffer = Rc::new(RefCell::new(vec![0; numbers.len() * elements.size()]));
+    let view = View { elements, buffer };
+    for (index, number) in numbers.into_iter().enumerate() {
+        let number =
+            number.ok_or_else(|| Stop::unsupported("a typed array of unknown elements"))?;
+        view.set(index, number);
+    }
+    Ok(Value::View(Rc::new(view)))
+}
+
+/// The value `JSON.parse` returns for a document.
+fn json<'a>(document: serde_json::Value) -> Value<'a> {
+    match document {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::Bool(value) => Value::Bool(value),
+        serde_json::Value::Number(number) => Value::Number(number.as_f64().unwrap_or(f64::NAN)),
+        serde_json::Value::String(text) => Value::string(&text),
+        serde_json::Value::Array(elements) => {
+            Value::array(elements.into_iter().map(json).collect())
+        }
+        serde_json::Value::Object(properties) => Value::Object(Rc::new(RefCell::new(
+            properties
+                .into_iter()
+                .map(|(name, value)| (name, json(value)))
+                .collect(),
+        ))),
+    }
+}
+
+/// `text.split(separator)`.
+fn split<'a>(text: &[u16], separator: &[u16]) -> Vec<Value<'a>> {
+    let string = |units: &[u16]| Value::String(JsString::from(units.to_vec()));
+    if separator.is_empty() {
+        return text.chunks(1).map(string).collect();
+    }
+    let mut parts = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest
+        .windows(separator.len())
+        .position(|window| window == separator)
+    {
+        parts.push(string(&rest[..at]));
+        rest = &rest[at + separator.len()..];
+    }
+    parts.push(string(rest));
+    parts
+}
+
+/// Decodes base64 as `atob` does: ignores ASCII whitespace and accepts missing padding.
+pub(super) fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    use base64::engine::general_purpose::GeneralPurpose;
+    use base64::engine::{DecodePaddingMode, GeneralPurposeConfig};
+
+    let engine = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new()
+            .with_decode_allow_trailing_bits(true)
+            .with_decode_padding_mode(DecodePaddingMode::Indifferent),
+    );
+    let text: String = text
+        .chars()
+        .filter(|character| !character.is_ascii_whitespace())
+        .collect();
+    engine.decode(text).ok()
 }
 
 /// Tests membership using `SameValueZero`, unless the result depends on registers.

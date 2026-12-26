@@ -3,14 +3,15 @@
 use std::mem;
 
 use oxc::ast::ast::{
-    AssignmentExpression, BindingPattern, Expression, SimpleAssignmentTarget, Statement,
-    UpdateExpression, VariableDeclarator,
+    AssignmentExpression, Expression, SimpleAssignmentTarget, Statement, UpdateExpression,
+    VariableDeclarator,
 };
 use oxc::ast_visit::{Visit, walk};
 
-use super::run::{CallScope, Frame, Run, Stop};
+use super::run::{CallScope, Frame, Run};
 use crate::js::ast::{Binding, Script};
 use crate::vm::HashMap;
+use crate::vm::extract::Prelude;
 use crate::vm::session::Session;
 use crate::vm::value::{Env, Scope, Value};
 
@@ -23,7 +24,7 @@ use crate::vm::value::{Env, Scope, Value};
 #[must_use]
 pub(crate) fn setup<'a>(
     session: &Session<'a>,
-    prelude: &[&'a Statement<'a>],
+    prelude: &[Prelude<'a>],
     statements: &'a [Statement<'a>],
 ) -> (
     HashMap<Binding<'a>, Value<'a>>,
@@ -34,7 +35,7 @@ pub(crate) fn setup<'a>(
     run.run_setup(around.clone(), prelude.iter().copied());
     run.unavailable.to_mut().clear();
     let own = Env::scope(HashMap::default(), Some(around.clone()));
-    run.run_setup(own.clone(), statements);
+    run.run_setup(own.clone(), statements.iter().map(Prelude::Statement));
     around.borrow_mut().variables.clear();
     let bindings = mem::take(&mut own.borrow_mut().variables);
     (bindings, run.unavailable.into_owned())
@@ -46,7 +47,7 @@ impl<'ast> Run<'ast, '_> {
     fn run_setup(
         &mut self,
         scope: Scope<'ast>,
-        statements: impl IntoIterator<Item = &'ast Statement<'ast>>,
+        statements: impl IntoIterator<Item = Prelude<'ast>>,
     ) {
         self.frames.push(Frame {
             this: Value::Undefined,
@@ -54,6 +55,20 @@ impl<'ast> Run<'ast, '_> {
         });
         self.setup = Some(scope);
         for statement in statements {
+            let statement = match statement {
+                Prelude::Statement(statement) => statement,
+                Prelude::Parameter(parameter, argument) => {
+                    let binding = Binding::Symbol(parameter.symbol_id());
+                    match self.expression(argument) {
+                        Ok(value) => self.declare(binding, value),
+                        Err(stop) => {
+                            let reason = stop.reason();
+                            self.unavailable.to_mut().insert(binding, reason);
+                        }
+                    }
+                    continue;
+                }
+            };
             let mut written = Written {
                 script: self.session.script,
                 bindings: Vec::new(),
@@ -66,10 +81,7 @@ impl<'ast> Run<'ast, '_> {
                     }
                 }
                 Err(stop) => {
-                    let reason = match *stop {
-                        Stop::Throw(value) => format!("it throws {}", value.expr()),
-                        Stop::Unsupported(reason) => reason,
-                    };
+                    let reason = stop.reason();
                     for binding in written.bindings {
                         // Global-object members are not tracked, so writes to them do not
                         // invalidate a tracked binding.
@@ -97,9 +109,12 @@ struct Written<'a> {
 
 impl<'a> Visit<'a> for Written<'a> {
     fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
-        if let BindingPattern::BindingIdentifier(name) = &declarator.id {
-            self.bindings.push(Binding::Symbol(name.symbol_id()));
-        }
+        let names = declarator.id.get_binding_identifiers();
+        self.bindings.extend(
+            names
+                .into_iter()
+                .map(|name| Binding::Symbol(name.symbol_id())),
+        );
         walk::walk_variable_declarator(self, declarator);
     }
 

@@ -56,7 +56,7 @@ pub(super) fn run<'a>(program: &mut Program<'a>, analysis: &mut Analysis<'a>) ->
             continue;
         };
         let slots = slots.remove(&id).unwrap_or_default();
-        let bindings = &analysis.bindings;
+        let bindings = &analysis.bindings();
         if creation.function == root
             || analysis.scope(id) != creation.function
             || !bindings.is_written_once(&id)
@@ -442,7 +442,8 @@ impl<'a> VisitMut<'a> for Split<'_, 'a> {
                         .pop()
                         .unwrap_or_else(|| void_zero(assignment.span, &self.analysis.ast))
                 };
-                return;
+                // The elements may use slots of other arrays being split.
+                return walk_mut::walk_expression(self, expression);
             }
         }
         walk_mut::walk_expression(self, expression);
@@ -529,6 +530,12 @@ mod tests {
         );
         testing::assert_contains(&output, &["h(r_0);", "r_0 = i;"]);
         testing::assert_lacks(&output, &["r_0 = void 0", "["]);
+        // An element may read a slot of another array.
+        let output = transform(
+            "function f() { var r, s; r = [g()]; s = [r[0], void 0]; s[1] = r[0]; h(s[0], s[1]); }",
+        );
+        testing::assert_contains(&output, &["s_0 = r_0", "s_1 = r_0", "h(s_0, s_1);"]);
+        testing::assert_lacks(&output, &["["]);
         // A `void` element runs its operand without writing the local.
         let output =
             transform("function f() { var r; r = [void (7 ^ k ^ (7 ^ k))]; r[0] = 1; g(r[0]); }");

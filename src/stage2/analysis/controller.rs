@@ -115,10 +115,9 @@ fn pushed_frames(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
 
     use super::*;
-    use crate::vm::{Constant, Instruction, Listing, Path, Position};
+    use crate::vm::{Constant, Instruction, Instructions, Listing, Path, Position};
 
     /// Builds a probe at pc 100 that pushes its own frame and creates helpers that push theirs.
     /// `stubs` maps helper entries to frame names.
@@ -142,7 +141,7 @@ mod tests {
             };
             Effect::Let(0, call)
         };
-        let mut instructions = BTreeMap::new();
+        let mut instructions = Instructions::default();
         // Straight-line code from `start`, one effect per instruction.
         let mut run = |start: u32, effects: Vec<Effect>| {
             let last = start + effects.len() as u32 - 1;

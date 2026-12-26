@@ -2,16 +2,18 @@
 //! Recovers the execution plan and record names from worker source and VM constants. Accepts
 //! only the WebAssembly kernels corresponding to those measurements.
 
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use oxc::ast::ast::{
-    CallExpression, Expression, MemberExpression, StringLiteral, VariableDeclarator,
+    CallExpression, Expression, MemberExpression, PropertyKey, StringLiteral, VariableDeclarator,
 };
 use oxc::ast_visit::{Visit, walk};
 use oxc::str::Ident;
+use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 
 use super::syntax::{is_optional_call, member};
@@ -20,7 +22,7 @@ use crate::js::{self, JsObject, json};
 use crate::performance_clock::{PerformanceClock, Resolution};
 use crate::stage2::analysis::recognize::ProbeView;
 use crate::stage2::worker_timing::Samples;
-use crate::vm::{Constant, Term};
+use crate::vm::{Constant, Term, decode_text, field_name, is_field_name};
 use crate::{candidates, listing};
 
 /// Recovered benchmark execution plan and output field names.
@@ -173,7 +175,7 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
     let sources: Vec<String> = strings
         .iter()
         .filter(|text| text.contains("WebAssembly"))
-        .filter_map(|source| crate::deobfuscate(source.clone()).ok())
+        .filter_map(|source| crate::deobfuscate::deobfuscate(decode_strings(source)).ok())
         .map(|deobfuscated| deobfuscated.text)
         .collect();
     let parsed = sources
@@ -212,7 +214,29 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
         .find(|items| items.len() == order.len() && *items != order)?;
     // The worker's source begins `var plan={<order>:[...],<iterations>:[...],`,
     // and the record takes the same two names.
-    // Hex names start with `_`.
+    // Hex names start with `_`. Builds that number their result fields store them as such, just
+    // before the visibility.
+    let numbered: Vec<&String> = probe
+        .strings
+        .features()
+        .iter()
+        .take_while(|text| *text != "visibilityState")
+        .filter(|text| is_field_name(text))
+        .collect();
+    if let [.., order_field, iterations_field, visible_field] = numbered[..] {
+        return Some(Fields {
+            samples,
+            compilation,
+            total,
+            order: order.iter().map(|&index| index as usize).collect(),
+            iterations: iterations.clone(),
+            rounds: number(&rounds)?,
+            warmup: number(&warmup)?,
+            order_field: order_field.clone(),
+            iterations_field: iterations_field.clone(),
+            visible_field: visible_field.clone(),
+        });
+    }
     let identifier = |text: &str| {
         !text.is_empty()
             && text
@@ -254,6 +278,33 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
         iterations_field,
         visible_field,
     })
+}
+
+/// Replaces the calls of the string decoder a worker's `source` makes for itself, as in
+/// `var a=(function(global,key){...})(globalThis,30069);`, with the strings they return.
+fn decode_strings(source: &str) -> String {
+    static DECODER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"var (\w+)=\(function [\s\S]*?\}\)\(globalThis,(\d+)\);")
+            .expect("a fixed pattern")
+    });
+    let Some(decoder) = DECODER.captures(source) else {
+        return source.to_owned();
+    };
+    let (_, [name, key]) = decoder.extract();
+    let Ok(key) = key.parse() else {
+        return source.to_owned();
+    };
+    let calls =
+        Regex::new(&format!(r#"\b{name}\(("(?:[^"\\]|\\.)*")\)"#)).expect("a name is a pattern");
+    let decoded = |captures: &Captures<'_>| {
+        let text: Option<String> = serde_json::from_str(&captures[1]).ok();
+        let text = text.and_then(|text| decode_text(&text, key));
+        text.map_or_else(
+            || captures[0].to_owned(),
+            |text| serde_json::to_string(&text).expect("strings serialize"),
+        )
+    };
+    calls.replace_all(source, decoded).into_owned()
 }
 
 /// Digest of the kernel functions measured by the profiles; see [`functions_digest`].
@@ -366,8 +417,12 @@ impl<'a> Visit<'a> for Worker<'a> {
             });
             if let Some(data) = data.last() {
                 self.outputs = ast::key_values(data)
-                    .filter_map(|property| {
-                        ast::key_str(&property.key, property.computed).map(str::to_owned)
+                    .filter_map(|property| match &property.key {
+                        // The probe copies numbered fields to its record.
+                        PropertyKey::NumericLiteral(number) => {
+                            Some(field_name(number.value as usize))
+                        }
+                        key => ast::key_str(key, property.computed).map(str::to_owned),
                     })
                     .collect();
             }
@@ -401,6 +456,15 @@ mod tests {
             js::stringify_object(&sample().collect(&measurement)),
             r#"{"order":[3,2,0,1],"iterations":[9,8,7,0],"visible":true,"samples":[[0.5]],"compile":1.5,"total":2}"#
         );
+    }
+
+    #[test]
+    fn decodes_the_strings_a_worker_hides() {
+        // "ab" under the key 0x0102 is the bytes 0x63 0x63.
+        let source =
+            r#"var a=(function d(o,v){return v})(globalThis,258);x[a("\f\r\t\n\fY2M=")]=a(b);"#;
+        assert!(decode_strings(source).ends_with(r#"x["ab"]=a(b);"#));
+        assert_eq!(decode_strings("a(1)"), "a(1)");
     }
 
     /// Checks that recorded device speeds determine kernel samples on the worker's clock.

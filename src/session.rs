@@ -6,20 +6,25 @@
 //! generated at session startup. Writes artifacts and progress to [`Sink`] immediately so
 //! diagnostics survive later failures.
 
+mod ahead;
 mod challenge_page;
 mod channel;
 mod initial;
 mod interaction;
 mod probes;
 mod sink;
+mod stun;
 mod timing;
 mod widget;
 
 pub use channel::Stage;
+pub(crate) use initial::Navigation;
 pub use sink::Sink;
 pub(crate) use sink::{Discard, SinkFailed};
+pub(crate) use widget::{
+    Attempt, Embedding, Expect, native, navigate, prepare, send_first_payload,
+};
 pub use widget::{Clearance, Outcome};
-pub(crate) use widget::{Embedding, Expect, native, navigate, prepare, send_first_payload};
 
 #[cfg(test)]
 mod tests {

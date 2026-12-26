@@ -71,8 +71,8 @@ fn inline<'a>(statements: &mut [Statement<'a>], analysis: &Analysis<'a>) -> bool
             && let ArrowFunctionBody::FunctionBody(body) = &arrow.body
             && body.directives.is_empty()
             && !returns(body)
-            && analysis.bindings.is_written_once(&id)
-            && analysis.bindings.references(&id) == 1
+            && analysis.bindings().is_written_once(&id)
+            && analysis.bindings().references(&id) == 1
         {
             arrows.insert(id, analysis.save(body.as_ref()));
         }

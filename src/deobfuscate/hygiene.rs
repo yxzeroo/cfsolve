@@ -53,7 +53,7 @@ pub(super) fn run<'a>(program: &mut Program<'a>, analysis: &mut Analysis<'a>) {
         let name = analysis.suffixed_name(analysis.name(id));
         let name = Ident::from_str_in(&name, &analysis.ast);
         let symbol = id.local().expect("a conflicting binding is declared");
-        analysis.scoping.set_symbol_name(symbol, name);
+        analysis.rename(symbol, name);
         renamed.insert(id, name);
     }
     Rename {

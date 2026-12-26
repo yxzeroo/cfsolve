@@ -77,6 +77,7 @@ http-body-util = { version = "0.1", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging", "ring"], optional = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12", "ring"], optional = true }
 rcgen = { version = "0.14", features = ["x509-parser"], optional = true }
+chrono-tz = { version = "0.10.4", default-features = false, features = ["std"] }
 
 # `CLOCK_MONOTONIC`, the time base Chrome's `performance.now()` is derived from.
 [target.'cfg(unix)'.dependencies]
@@ -85,7 +86,10 @@ libc = "0.2.189"
 # `QueryPerformanceCounter`, the time base Chrome's `performance.now()` is derived from on
 # Windows.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Performance"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+] }
 
 # Chrome 154's ClientHello: ML-DSA and GREASE signature algorithms and the
 # trust_anchors extension, which the published crates cannot send. See the

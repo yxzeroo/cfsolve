@@ -84,6 +84,14 @@ impl ChallengePage {
         }))
     }
 
+    /// The route the page's scripts are served from: `g` in `/h/g/orchestrate/`.
+    #[must_use]
+    pub(crate) fn route(&self) -> Option<&str> {
+        let mut segments = self.orchestrator.path_segments()?;
+        segments.find(|segment| *segment == "h")?;
+        segments.next()
+    }
+
     /// Combines the inline options script and orchestrator for session extraction.
     #[must_use]
     pub(crate) fn javascript(&self, orchestrator: &str) -> String {

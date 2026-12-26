@@ -10,7 +10,7 @@ use oxc::syntax::operator::{BinaryOperator, UnaryOperator};
 use crate::js;
 use crate::vm::HashMap;
 use crate::vm::output::Term;
-use crate::vm::value::{JsString, Value};
+use crate::vm::value::{Callable, JsString, Value};
 
 impl Value<'_> {
     /// Applies `ToNumber` to a concrete value.
@@ -90,6 +90,14 @@ pub(super) fn unary_value<'a>(operator: UnaryOperator, argument: Value<'a>) -> V
 /// Compares concrete values with `===`. Returns `None` for register-dependent comparisons.
 pub(super) fn strict_equal<'a>(left: &Value<'a>, right: &Value<'a>) -> Option<bool> {
     Some(match (left, right) {
+        // The machine compares the program's functions with builtins it kept to handle those
+        // specially. The program's are taken to be others.
+        (Value::Symbolic(_), Value::Function(callable))
+        | (Value::Function(callable), Value::Symbolic(_))
+            if matches!(**callable, Callable::Builtin(_) | Callable::Standard(_)) =>
+        {
+            false
+        }
         (Value::Symbolic(_), _) | (_, Value::Symbolic(_)) => return None,
         (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => true,
         (Value::Bool(a), Value::Bool(b)) => a == b,
@@ -99,6 +107,8 @@ pub(super) fn strict_equal<'a>(left: &Value<'a>, right: &Value<'a>) -> Option<bo
         (Value::Object(a), Value::Object(b)) => Rc::ptr_eq(a, b),
         (Value::Set(a), Value::Set(b)) => Rc::ptr_eq(a, b),
         (Value::Map(a), Value::Map(b)) => Rc::ptr_eq(a, b),
+        (Value::Buffer(a), Value::Buffer(b)) => Rc::ptr_eq(a, b),
+        (Value::View(a), Value::View(b)) => Rc::ptr_eq(a, b),
         (Value::Function(a), Value::Function(b)) => Rc::ptr_eq(a, b),
         (Value::Symbol(a), Value::Symbol(b)) => Rc::ptr_eq(a, b),
         (Value::Namespace(a), Value::Namespace(b)) => a == b,
@@ -114,6 +124,8 @@ fn is_object(value: &Value<'_>) -> bool {
             | Value::Object(_)
             | Value::Set(_)
             | Value::Map(_)
+            | Value::Buffer(_)
+            | Value::View(_)
             | Value::Function(_)
             | Value::Namespace(_)
     )
@@ -160,7 +172,12 @@ fn concrete_binary<'a>(
     right: &Value<'a>,
 ) -> Option<Value<'a>> {
     if left.is_symbolic() || right.is_symbolic() {
-        return None;
+        let equal = match operator {
+            BinaryOperator::StrictEquality => true,
+            BinaryOperator::StrictInequality => false,
+            _ => return None,
+        };
+        return strict_equal(left, right).map(|same| Value::Bool(same == equal));
     }
     let numbers = || Some((left.number()?, right.number()?));
     Some(match operator {

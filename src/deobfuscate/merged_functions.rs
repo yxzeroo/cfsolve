@@ -59,7 +59,7 @@ pub(super) fn run<'a>(program: &mut Program<'a>, analysis: &mut Analysis<'a>) ->
     calls.visit_program(program);
     let mut splits = HashMap::default();
     for (id, picked) in calls.picked {
-        if picked.calls != analysis.bindings.references(&id) {
+        if picked.calls != analysis.bindings().references(&id) {
             continue;
         }
         let scope = analysis.scope(id);
@@ -114,7 +114,7 @@ fn selection<'a>(function: &'a Function<'a>, analysis: &Analysis<'a>) -> Option<
     };
     if function.r#async
         || function.generator
-        || analysis.bindings.references(&selector) != 1
+        || analysis.bindings().references(&selector) != 1
         || ast::fold_number(&switch.discriminant, &depends_on_selector).is_none()
     {
         return None;

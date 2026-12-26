@@ -143,7 +143,7 @@ async fn encoded_post(
     referer: &str,
     post_url: &Url,
     cf_chl: &str,
-    encoded_body: String,
+    encoded_body: Vec<u8>,
 ) -> Result<Response, wreq::Error> {
     let length = encoded_body.len().to_string();
     let origin = document.origin().ascii_serialization();
@@ -166,7 +166,7 @@ pub async fn post_orchestrator(
     page: &Url,
     post_url: &Url,
     cf_chl: &str,
-    encoded_body: String,
+    encoded_body: Vec<u8>,
 ) -> Result<Response> {
     encoded_post(
         client,
@@ -272,7 +272,7 @@ pub async fn post_challenge(
     iframe: &Iframe,
     post_url: &Url,
     cf_chl: &str,
-    encoded_body: String,
+    encoded_body: Vec<u8>,
 ) -> Result<Response> {
     let referer = iframe_referrer(client, iframe);
     encoded_post(
@@ -446,6 +446,20 @@ mod tests {
         );
     }
 
+    /// The server accepts one connection and answers one request on it, so this only succeeds if
+    /// the navigation uses the connection opened before it, and nothing else was sent.
+    #[tokio::test]
+    async fn a_connection_opened_ahead_carries_the_next_request() {
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi".to_vec();
+        let (address, server) = serve(vec![ok]);
+        let client = BrowserClient::from_http(Client::builder().build().unwrap());
+        let page = Url::parse(&format!("http://{address}/page")).unwrap();
+        client.connect(&page).await;
+        assert_eq!(navigate(&client, &page).await.unwrap().html, "hi");
+        let received = server.join().unwrap();
+        assert!(received[0].head.starts_with("GET /page "));
+    }
+
     /// Runs widget requests against a loopback server. Returns its address and lowercase
     /// request headers. The WebKit case matches captured Safari traffic: the loader redirects,
     /// and the page sends its origin as referrer when no policy is specified.
@@ -599,7 +613,7 @@ mod tests {
         assert_eq!(body, "abc+$-123");
         let headers = head.to_ascii_lowercase();
         for expected in [
-            "content-type: text/plain;charset=utf-8",
+            "content-type: application/octet-stream",
             "cf-chl: token",
             "cf-chl-ra: 0",
             "content-length: 9",

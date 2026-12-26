@@ -18,7 +18,37 @@ use crate::io::Artifacts;
 #[global_allocator]
 static ALLOCATOR: MiMalloc = MiMalloc;
 
+/// Asks Windows not to run this process on a hybrid processor's slow cores. It would, since the
+/// process has no window and often waits for the network.
+#[cfg(windows)]
+fn prefer_fast_cores() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+        ProcessPowerThrottling, SetProcessInformation,
+    };
+
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: the pointer is to a live `PROCESS_POWER_THROTTLING_STATE`, which the call only reads,
+    // and the size is its own. Windows versions without this setting refuse it, which changes
+    // nothing.
+    unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const state).cast(),
+            size_of_val(&state) as u32,
+        );
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    prefer_fast_cores();
     let Some(arguments) = cli::parse(env::args_os().skip(1))? else {
         println!("{}", cli::USAGE);
         return Ok(());

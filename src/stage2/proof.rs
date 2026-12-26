@@ -1,15 +1,14 @@
 //! Runs the returned worker's timed SHA-256 nonce search using recovered checkbox proof
 //! settings.
 
-use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
-use super::worker_timing::{self, Samples};
+use super::worker_timing::Samples;
 use crate::js::{JsObject, JsValue, Options};
 
 /// Search input: nonce prefix and counter, plus a suffix included in the digest.
@@ -37,25 +36,13 @@ fn leading_zeros(digest: &[u8]) -> u32 {
 }
 
 impl Challenge {
-    /// Runs one worker with a budget starting when its script begins. Computes real digests but
-    /// paces delivery to match the browser's crypto-thread and event-loop round trips.
-    fn search_timed(
-        &self,
-        start: u32,
-        budget: Duration,
-        startup: Duration,
-        digest_cost: Duration,
-    ) -> Result<Answer> {
+    /// Runs one worker, which computes `hashes` digests from the nonce `start`.
+    fn search_from(&self, start: u32, hashes: u64) -> Answer {
         use sha2::Digest;
 
-        worker_timing::spin_until(Instant::now(), startup)?;
-        let began = Instant::now();
-        let mut next = u64::from(start);
         let mut answer = Answer::default();
-        loop {
-            let digest_began = Instant::now();
+        for next in u64::from(start)..u64::from(start) + hashes {
             let nonce = format!("{}{next}", self.prefix);
-            next += 1;
             let digest = Sha256::new()
                 .chain_update(nonce.as_bytes())
                 .chain_update(self.suffix.as_bytes())
@@ -68,16 +55,19 @@ impl Challenge {
                 answer.leading_zeros = zeros;
             }
             answer.hashes += 1;
-            worker_timing::spin_until(digest_began, digest_cost)?;
-            if began.elapsed() >= budget {
-                return Ok(answer);
-            }
         }
+        answer
     }
 
-    /// Runs workers with independent budgets and incrementing nonces. On equal scores, the
-    /// first reply wins, matching the message handler.
-    pub fn search(&self, starts: &[u32], budget: Duration, costs: &WorkerCosts) -> Result<Answer> {
+    /// Runs workers with independent budgets and incrementing nonces, and returns the best answer
+    /// with the time a browser would have taken. Each worker computes as many digests as a
+    /// browser's does within `budget`, only faster. On equal scores, the first worker wins.
+    pub fn search(
+        &self,
+        starts: &[u32],
+        budget: Duration,
+        costs: &WorkerCosts,
+    ) -> Result<(Answer, Duration)> {
         // The workers are created together, so they share one start-up delay.
         let startup =
             Samples::try_new(&costs.startup_ms, 1000.0, "proof worker startup")?.pick()?;
@@ -86,31 +76,54 @@ impl Challenge {
             .iter()
             .map(|_| digest.pick())
             .collect::<Result<_>>()?;
-        let workers = starts.iter().zip(&digests);
-        let (send, receive) = mpsc::channel();
-        thread::scope(|scope| {
-            for (&start, &digest) in workers {
-                let send = send.clone();
-                scope.spawn(move || {
-                    let _ = send.send(self.search_timed(start, budget, startup, digest));
-                });
-            }
-            drop(send);
-            let mut answers = receive.into_iter();
-            let mut best = answers
-                .next()
-                .context("proof workers produced no answer")??;
-            for answer in answers {
-                let answer = answer?;
-                let hashes = best.hashes + answer.hashes;
+        let answers: Vec<Answer> = thread::scope(|scope| {
+            let workers: Vec<_> = starts
+                .iter()
+                .zip(&digests)
+                .map(|(&start, &digest)| {
+                    scope.spawn(move || self.search_from(start, hashes(budget, digest)))
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().map_err(|_| anyhow!("a proof worker failed")))
+                .collect::<Result<_>>()
+        })?;
+        let total = answers.iter().map(|answer| answer.hashes).sum();
+        let best = answers
+            .into_iter()
+            .reduce(|best, answer| {
                 if answer.leading_zeros > best.leading_zeros {
-                    best = answer;
+                    answer
+                } else {
+                    best
                 }
-                best.hashes = hashes;
-            }
-            Ok(best)
-        })
+            })
+            .context("proof workers produced no answer")?;
+        // A worker stops after the digest that uses up its budget.
+        let last = digests.into_iter().max().unwrap_or_default();
+        let took = startup
+            .checked_add(budget)
+            .and_then(|took| took.checked_add(last))
+            .context("the proof's duration is out of range")?;
+        Ok((
+            Answer {
+                hashes: total,
+                ..best
+            },
+            took,
+        ))
     }
+}
+
+/// How many digests a worker computes that checks its `budget` after each, one taking `digest`.
+fn hashes(budget: Duration, digest: Duration) -> u64 {
+    if digest.is_zero() {
+        return 1;
+    }
+    (budget.as_secs_f64() / digest.as_secs_f64())
+        .ceil()
+        .max(1.0) as u64
 }
 
 /// Measured proof-worker timing samples: delay from worker creation to budget start, and
@@ -204,12 +217,13 @@ impl Proof {
             .collect();
         let budget = Duration::try_from_secs_f64(self.budget_ms / 1000.0)
             .context("proof time budget is out of range")?;
-        let answer = self
+        let (answer, took) = self
             .challenge(options, started_ms)?
             .search(&starts, budget, costs)?;
         Ok(ProofSearch {
             answer,
             workers: count,
+            took,
         })
     }
 }
@@ -217,6 +231,8 @@ impl Proof {
 pub struct ProofSearch {
     pub answer: Answer,
     pub workers: usize,
+    /// How long a browser's workers would have taken, which is longer than these did.
+    pub took: Duration,
 }
 
 #[cfg(test)]
@@ -224,10 +240,10 @@ mod tests {
     use super::*;
     use crate::js::{self, json};
 
-    /// Checks that startup happens before hashing and digest round-trip delays limit each
-    /// worker's hash count to the measured browser rate.
+    /// Checks that the workers compute as many digests as a browser's would, and report the time
+    /// it would take: the start-up, then the budget.
     #[test]
-    fn measured_costs_pace_the_workers_like_a_browser() {
+    fn workers_hash_as_much_as_a_browser_in_its_time() {
         let costs = WorkerCosts {
             startup_ms: vec![15.0],
             digest_us: vec![100.0],
@@ -236,27 +252,16 @@ mod tests {
             prefix: "ray|1|0|".into(),
             suffix: "suffix".into(),
         };
-        let began = Instant::now();
-        let answer = challenge
+        let (answer, took) = challenge
             .search(&[1, 2, 3], Duration::from_millis(20), &costs)
             .unwrap();
-        let elapsed = began.elapsed();
-        assert!(
-            elapsed >= Duration::from_millis(35),
-            "start-up and budget run in turn: {elapsed:?}"
-        );
-        assert!(
-            answer.hashes <= 3 * 201,
-            "at most one digest per 100 µs per worker, plus the final one: {}",
-            answer.hashes
-        );
-        assert!(
-            answer.hashes >= 3 * 10,
-            "workers competing for cores hash less, as a browser's would, but not this much \
-             less: {}",
-            answer.hashes
-        );
+        assert_eq!(took, Duration::from_micros(15_000 + 20_000 + 100));
+        assert_eq!(answer.hashes, 3 * 200);
         assert!(answer.nonce.starts_with("ray|1|0|"));
+        // The score is the nonce's own.
+        use sha2::Digest;
+        let digest = Sha256::digest(format!("{}suffix", answer.nonce));
+        assert_eq!(leading_zeros(&digest), answer.leading_zeros);
     }
 
     #[test]
@@ -278,7 +283,9 @@ mod tests {
             startup_ms: vec![0.0],
             digest_us: vec![0.0],
         };
-        let ProofSearch { answer, workers } = proof.search(&options, 123, 4.0, &free).unwrap();
+        let ProofSearch {
+            answer, workers, ..
+        } = proof.search(&options, 123, 4.0, &free).unwrap();
         assert_eq!(workers, 3, "ceil(4 * .75)");
         assert_eq!(
             answer.hashes, 3,

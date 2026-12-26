@@ -17,18 +17,58 @@ pub struct ResponseMetrics {
     pub encoded_bytes: u64,
     pub decoded_bytes: u64,
     pub content_encoding: String,
+    /// Each `Server-Timing` metric's name and `dur`, for those that have one.
     pub server_timing: Vec<(String, f64)>,
+    /// Each `Server-Timing` metric's name and `desc`, which is empty if absent.
+    pub descriptions: Vec<(String, String)>,
 }
 
-/// Returns each `Server-Timing` metric's name and `dur`, skipping metrics without a duration.
-fn server_timing(headers: &HeaderMap) -> Vec<(String, f64)> {
+/// The `Server-Timing` metrics of a response.
+fn metrics(headers: &HeaderMap) -> impl Iterator<Item = &str> {
     headers
         .get_all("server-timing")
         .iter()
         .filter_map(|header| header.to_str().ok())
         .flat_map(|header| split_unquoted(header, ','))
-        .filter_map(metric_duration)
-        .collect()
+}
+
+/// Returns each `Server-Timing` metric's name and `dur`, skipping metrics without a duration.
+fn server_timing(headers: &HeaderMap) -> Vec<(String, f64)> {
+    metrics(headers).filter_map(metric_duration).collect()
+}
+
+/// Returns a `Server-Timing` metric's name and `desc`.
+fn metric_description(metric: &str) -> Option<(String, String)> {
+    let mut parts = split_unquoted(metric, ';');
+    let name = parts.next()?.trim();
+    let description = parts.find_map(|part| {
+        let (key, value) = part.trim().split_once('=')?;
+        let value = value.trim();
+        key.trim().eq_ignore_ascii_case("desc").then(|| {
+            match value
+                .strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"'))
+            {
+                Some(quoted) => unescape(quoted),
+                None => value.to_owned(),
+            }
+        })
+    });
+    (!name.is_empty()).then(|| (name.to_owned(), description.unwrap_or_default()))
+}
+
+/// Resolves the backslash escapes of a quoted string.
+fn unescape(quoted: &str) -> String {
+    let mut characters = quoted.chars();
+    let mut text = String::with_capacity(quoted.len());
+    while let Some(character) = characters.next() {
+        text.extend(if character == '\\' {
+            characters.next()
+        } else {
+            Some(character)
+        });
+    }
+    text
 }
 
 /// Parses a `Server-Timing` metric's name and finite `dur`, if present.
@@ -129,6 +169,9 @@ pub async fn read_encoded(response: Response) -> Result<(Vec<u8>, ResponseMetric
         None => String::new(),
     };
     let server_timing = server_timing(response.headers());
+    let descriptions = metrics(response.headers())
+        .filter_map(metric_description)
+        .collect();
     let uri = response.uri().to_string();
     let encoded = response.bytes().await?;
     let decoded = decode_body(&encoded, &content_encoding)
@@ -138,6 +181,7 @@ pub async fn read_encoded(response: Response) -> Result<(Vec<u8>, ResponseMetric
         decoded_bytes: decoded.len() as u64,
         content_encoding,
         server_timing,
+        descriptions,
     };
     Ok((decoded, metrics))
 }

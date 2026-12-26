@@ -11,7 +11,7 @@ pub(crate) use numeric::{
     string_number, uint32, ushr,
 };
 pub use objects::{Options, Payload, Window};
-pub(crate) use value::{
-    ErrorValue, from_value, json, number, present, string, stringify_object, truthy,
-};
+#[cfg(test)]
+pub(crate) use value::stringify_object;
+pub(crate) use value::{ErrorValue, from_value, json, number, present, string, truthy};
 pub use value::{JsObject, JsValue};

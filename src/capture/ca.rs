@@ -86,7 +86,10 @@ impl CertificateAuthority {
         params.distinguished_name.push(DnType::CommonName, host);
         let cert = params.signed_by(&key, &self.issuer)?;
         let signing = sign::any_supported_type(&PrivateKeyDer::Pkcs8(key.serialize_der().into()))?;
-        let leaf = Arc::new(CertifiedKey::new(vec![cert.der().clone()], signing));
+        // The chain includes the CA so browsers can trust it by its key without installing it, as
+        // with Chrome's `--ignore-certificate-errors-spki-list`.
+        let chain = vec![cert.der().clone(), self.cert.clone()];
+        let leaf = Arc::new(CertifiedKey::new(chain, signing));
         leaves.insert(host.to_owned(), Arc::clone(&leaf));
         Ok(leaf)
     }

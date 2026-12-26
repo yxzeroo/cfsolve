@@ -4,12 +4,11 @@
 //! intersect them. [`forward`] is that intersection for callers that bring their own [`Facts`].
 
 use std::collections::btree_map::Entry as MapEntry;
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::iter;
 use std::ops::ControlFlow;
+use std::{iter, mem};
 
-use super::{Effect, HashMap, HashSet, Instruction, Listing, Path};
+use super::{Effect, Instruction, Instructions, Listing, Path};
 
 /// Few registers are live at a time. A vector keeps a fork to one allocation.
 #[derive(Clone, Debug, PartialEq)]
@@ -51,47 +50,55 @@ pub(crate) fn assign<K: Ord, V>(facts: &mut BTreeMap<K, V>, key: K, value: Optio
 /// Index control flow once for the normal and exceptional walks. Only joins need
 /// an intersection. Along a straight line we can carry the facts by value.
 pub(super) struct Graph<'a> {
-    pub(super) nodes: HashMap<u32, &'a Instruction>,
-    joins: HashSet<u32>,
+    instructions: &'a Instructions,
+    /// Whether several paths lead to each instruction, in the listing's order.
+    joins: Vec<bool>,
 }
+
+/// Facts on entry to each instruction, in the listing's order, where they were kept.
+pub(super) type Incoming<T> = Vec<Option<Registers<T>>>;
 
 impl<'a> Graph<'a> {
     pub(super) fn new(listing: &'a Listing) -> Self {
-        let mut nodes = HashMap::default();
-        let mut joins = HashSet::default();
-        let mut seen = HashSet::default();
-        nodes.reserve(listing.instructions.len());
-        seen.reserve(listing.instructions.len());
-        for (&pc, instruction) in &listing.instructions {
-            nodes.insert(pc, instruction);
+        let instructions = &listing.instructions;
+        let mut joins = vec![false; instructions.len()];
+        let mut seen = vec![false; instructions.len()];
+        for instruction in instructions.values() {
             for next in instruction.exits() {
-                if !seen.insert(next) {
-                    joins.insert(next);
+                if let Some(next) = instructions.place(next) {
+                    joins[next] |= mem::replace(&mut seen[next], true);
                 }
             }
         }
-        Self { nodes, joins }
+        Self {
+            instructions,
+            joins,
+        }
     }
 
     /// Keep facts for the instructions the rewrite needs, plus entries and joins.
-    /// No terminal path can contribute facts to another instruction.
+    /// No terminal path can contribute facts to another instruction. `transfer` is given the
+    /// instruction's place.
     pub(super) fn forward<T: Clone + PartialEq>(
         &self,
         entries: impl IntoIterator<Item = (u32, Registers<T>)>,
         keep: impl Fn(&Instruction) -> bool,
-        mut transfer: impl FnMut(u32, &'a Path, &mut Registers<T>) -> bool,
-    ) -> HashMap<u32, Registers<T>> {
-        let mut incoming = HashMap::default();
+        mut transfer: impl FnMut(usize, &'a Path, &mut Registers<T>) -> bool,
+    ) -> Incoming<T> {
+        let mut incoming: Incoming<T> = Vec::new();
+        incoming.resize_with(self.instructions.len(), || None);
         let mut pending = Vec::new();
-        incoming.reserve(self.nodes.len() / 8);
         for (pc, facts) in entries {
-            reach(&mut incoming, &mut pending, pc, facts);
+            if let Some(place) = self.instructions.place(pc) {
+                reach(&mut incoming, &mut pending, place, facts);
+            }
         }
-        while let Some(mut pc) = pending.pop() {
-            let mut facts = incoming[&pc].clone();
-            let mut current = self.nodes.get(&pc);
-            while let Some(&instruction) = current {
-                let mut edges = instruction
+        while let Some(mut place) = pending.pop() {
+            let mut facts = incoming[place].clone().expect("a pending place has facts");
+            loop {
+                let mut edges = self
+                    .instructions
+                    .at(place)
                     .paths
                     .iter()
                     .filter_map(|path| Some((path, path.exit.continues_at()?.pc)));
@@ -101,48 +108,50 @@ impl<'a> Graph<'a> {
                 };
                 for (path, target) in edges {
                     let mut branch = facts.clone();
-                    if transfer(pc, path, &mut branch) {
+                    if transfer(place, path, &mut branch)
+                        && let Some(target) = self.instructions.place(target)
+                    {
                         reach(&mut incoming, &mut pending, target, branch);
                     }
                 }
-                if !transfer(pc, last, &mut facts) {
+                if !transfer(place, last, &mut facts) {
                     break;
                 }
-                current = self.nodes.get(&next);
-                if current.is_none() || self.joins.contains(&next) || incoming.contains_key(&next) {
+                let Some(next) = self.instructions.place(next) else {
+                    break;
+                };
+                if self.joins[next] || incoming[next].is_some() {
                     reach(&mut incoming, &mut pending, next, facts);
                     break;
                 }
-                if current.is_some_and(|instruction| keep(instruction)) {
-                    incoming.insert(next, facts.clone());
+                if keep(self.instructions.at(next)) {
+                    incoming[next] = Some(facts.clone());
                 }
-                pc = next;
+                place = next;
             }
         }
         incoming
     }
 }
 
-/// Merges incoming `facts` at `pc`, revisiting `pc` if facts are lost.
+/// Merges incoming `facts` at `place`, revisiting it if facts are lost.
 fn reach<T: PartialEq>(
-    incoming: &mut HashMap<u32, Registers<T>>,
-    pending: &mut Vec<u32>,
-    pc: u32,
+    incoming: &mut Incoming<T>,
+    pending: &mut Vec<usize>,
+    place: usize,
     facts: Registers<T>,
 ) {
-    match incoming.entry(pc) {
-        Entry::Vacant(vacant) => {
-            vacant.insert(facts);
-            pending.push(pc);
-        }
-        Entry::Occupied(mut known) => {
-            let registers = &mut known.get_mut().0;
-            let before = registers.len();
-            registers.retain(|(key, value)| facts.get(*key) == Some(value));
-            if registers.len() < before {
-                pending.push(pc);
-            }
-        }
+    let Some(known) = &mut incoming[place] else {
+        incoming[place] = Some(facts);
+        pending.push(place);
+        return;
+    };
+    let before = known.0.len();
+    known
+        .0
+        .retain(|(key, value)| facts.get(*key) == Some(value));
+    if known.0.len() < before {
+        pending.push(place);
     }
 }
 
@@ -155,8 +164,11 @@ pub(super) fn rewrite<T: Clone + PartialEq>(
     transfer: impl Fn(&Path, &mut Registers<T>),
     rewrite_path: impl Fn(&mut Path, Registers<T>),
 ) {
-    let graph = Graph::new(listing);
     let keep = |instruction: &Instruction| instruction.effects().any(&candidate);
+    if !listing.instructions.values().any(keep) {
+        return;
+    }
+    let graph = Graph::new(listing);
     let step = |_, path: &Path, known: &mut Registers<T>| {
         transfer(path, known);
         true
@@ -166,8 +178,9 @@ pub(super) fn rewrite<T: Clone + PartialEq>(
     let hidden = listing.hidden.iter().map(|hidden| hidden.target.pc);
     let normal = graph.forward(functions.chain(hidden).map(entry), keep, step);
     let exceptional = graph.forward(exceptions.iter().copied().map(entry), keep, step);
-    for (pc, instruction) in &mut listing.instructions {
-        let Some(known) = normal.get(pc).or_else(|| exceptional.get(pc)) else {
+    let known = iter::zip(normal, exceptional).map(|(normal, exceptional)| normal.or(exceptional));
+    for (instruction, known) in iter::zip(listing.instructions.values_mut(), known) {
+        let Some(known) = known else {
             continue;
         };
         for path in &mut instruction.paths {
@@ -310,7 +323,7 @@ mod tests {
         let shared = || Registers(vec![(1, Term::Const(Constant::String("a".into())))]);
         assert_eq!(
             incoming,
-            HashMap::from_iter([(0, Constants::new()), (1, shared()), (2, shared())]),
+            [Some(Constants::new()), Some(shared())],
             "only register 1 agrees on every incoming path"
         );
     }

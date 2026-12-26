@@ -14,15 +14,6 @@ use crate::js::ast::{self, ParsedScript, Script};
 use crate::js::{JsValue, Options, Payload, Window, json};
 use crate::random_id;
 
-/// The global selector log serialized in the payload. Starts empty.
-#[must_use]
-pub(crate) fn selector_log(fields: &[Field]) -> Option<String> {
-    fields.iter().find_map(|field| match field.global()? {
-        (name, Shape::Stringified) => Some(name.to_owned()),
-        _ => None,
-    })
-}
-
 /// Supplies globals read by payload fields. Uses values installed by the initial program when
 /// available; otherwise infers the value from the expression. Getter calls read options,
 /// stringified reads report arrays, and plain reads report the interaction tally or a per-load
@@ -33,6 +24,7 @@ pub(crate) fn infer_globals(
     script: &ScriptState,
     options: &Options,
     installed: &Window,
+    selector_log: &str,
 ) -> Window {
     let mut globals = Window::new();
     for field in fields {
@@ -47,8 +39,9 @@ pub(crate) fn infer_globals(
                 .get(name)
                 .and_then(|getter| called(getter, options))
                 .unwrap_or_else(|| json!([])),
-            // No interaction has been recorded, so the collection is empty.
+            // Nothing has been recorded, so the collection is empty.
             (None, Shape::Stringified) => json!([]),
+            (None, Shape::Read) if name == selector_log => json!([]),
             (None, Shape::Read) => match &script.counters {
                 Some(tally) if tally.global == name => JsValue::Object(
                     tally
@@ -275,15 +268,16 @@ pub(crate) fn append_send_time(
     if let Some(sender) = &script.elapsed {
         payload.insert(sender.key.clone(), json!(elapsed));
     }
-    for key in &script.forwarded {
+    let logged = script.post_log.as_ref().map(|log| &log.option);
+    for key in script.forwarded.iter().chain(logged) {
         if let Some(value) = options.get(key) {
             payload.insert(key.clone(), value.clone());
         }
     }
 }
 
-/// Appends send-time fields without resource timings. Measures duration from the start mark to
-/// `send_at`; see [`append_send_time`].
+/// Appends send-time fields with the resource timings in `options`. Measures duration from the
+/// start mark to `send_at`; see [`append_send_time`].
 pub(crate) fn append_send_time_at(
     payload: &mut Payload,
     script: &ScriptState,
@@ -295,7 +289,12 @@ pub(crate) fn append_send_time_at(
         .as_ref()
         .and_then(|sender| options.get(&sender.mark)?.as_i64())
         .map_or(0, |mark| send_at - mark);
-    append_send_time(payload, script, options, &[], elapsed);
+    let listed = script
+        .timing
+        .as_ref()
+        .and_then(|timing| options.get(&timing.option)?.as_array());
+    let resources = listed.cloned().unwrap_or_default();
+    append_send_time(payload, script, options, &resources, elapsed);
 }
 
 #[cfg(test)]
@@ -458,13 +457,13 @@ mod tests {
         };
         let options = Options::from_iter([("opt".to_owned(), json!(["x"]))]);
         let installed = Window::from_iter([("unknown".to_owned(), json!("loadId"))]);
-        let globals = infer_globals(&fields, &script, &options, &installed);
+        let globals = infer_globals(&fields, &script, &options, &installed, "selectors");
         assert_eq!(
             JsValue::from(globals),
             json!({"unknown": "loadId", "tally": {"a": 0}, "getter": ["x"], "log": []})
         );
 
-        let guessed = infer_globals(&fields, &script, &options, &Window::new());
+        let guessed = infer_globals(&fields, &script, &options, &Window::new(), "selectors");
         assert_eq!(
             guessed["unknown"].as_str().unwrap().len(),
             6,

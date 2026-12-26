@@ -76,10 +76,8 @@ fn empty_probe(listing: &Listing, entry: u32, wrapper: &BTreeSet<String>) -> boo
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
-    use crate::vm::{Instruction, Path};
+    use crate::vm::{Instruction, Instructions, Path};
 
     #[test]
     fn empty_wrapper_resolves_register_constants_but_rejects_collection_work() {
@@ -104,7 +102,7 @@ mod tests {
             set_property(Term::Reg(7), Term::Reg(3)),
         ];
         let mut listing = Listing {
-            instructions: BTreeMap::from([(
+            instructions: Instructions::from([(
                 0,
                 Instruction {
                     pc: 0,

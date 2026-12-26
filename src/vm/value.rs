@@ -10,6 +10,7 @@ use super::interpret::Builtin;
 use super::output::{Constant, Term};
 use super::registers::Slots;
 use super::{HashMap, convert};
+use crate::js;
 use crate::js::ast::Binding;
 
 /// A value produced by a handler. Uses a word-sized discriminant so the whole value occupies
@@ -28,6 +29,11 @@ pub(crate) enum Value<'ast> {
     Set(Rc<RefCell<Vec<Value<'ast>>>>),
     /// A `Map` or `WeakMap`, with its entries in insertion order.
     Map(Rc<RefCell<Vec<(Value<'ast>, Value<'ast>)>>>),
+    /// An `ArrayBuffer`. The script uses buffers as scratch space and as caches of values it can
+    /// recompute, so runs share them instead of copying them.
+    Buffer(Rc<RefCell<Vec<u8>>>),
+    /// A typed array.
+    View(Rc<View>),
     Function(Rc<Callable<'ast>>),
     /// A `Symbol()`, which only equals itself.
     Symbol(Rc<()>),
@@ -46,6 +52,71 @@ pub(crate) enum Value<'ast> {
     /// The closure cells of the running function.
     Cells,
     Cell(u32),
+}
+
+/// A typed array over a whole buffer, which other arrays may share.
+pub(crate) struct View {
+    pub elements: Elements,
+    pub buffer: Rc<RefCell<Vec<u8>>>,
+}
+
+/// The element type of a typed array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Elements {
+    Uint8,
+    Uint16,
+    Int32,
+    Uint32,
+    Float64,
+}
+
+impl Elements {
+    pub(super) fn size(self) -> usize {
+        match self {
+            Self::Uint8 => 1,
+            Self::Uint16 => 2,
+            Self::Int32 | Self::Uint32 => 4,
+            Self::Float64 => 8,
+        }
+    }
+}
+
+impl View {
+    pub(super) fn len(&self) -> usize {
+        self.buffer.borrow().len() / self.elements.size()
+    }
+
+    /// The element at `index`, read in little-endian order as on every platform the script runs
+    /// on.
+    pub(super) fn get(&self, index: usize) -> Option<f64> {
+        let buffer = self.buffer.borrow();
+        let size = self.elements.size();
+        let bytes = buffer.get(index.checked_mul(size)?..)?.get(..size)?;
+        Some(match self.elements {
+            Elements::Uint8 => f64::from(bytes[0]),
+            Elements::Uint16 => f64::from(u16::from_le_bytes(bytes.try_into().ok()?)),
+            Elements::Int32 => f64::from(i32::from_le_bytes(bytes.try_into().ok()?)),
+            Elements::Uint32 => f64::from(u32::from_le_bytes(bytes.try_into().ok()?)),
+            Elements::Float64 => f64::from_le_bytes(bytes.try_into().ok()?),
+        })
+    }
+
+    /// Stores `value` at `index`, ignoring indexes past the end as JavaScript does.
+    pub(super) fn set(&self, index: usize, value: f64) {
+        let size = self.elements.size();
+        let mut buffer = self.buffer.borrow_mut();
+        let Some(bytes) = index
+            .checked_mul(size)
+            .and_then(|start| buffer.get_mut(start..)?.get_mut(..size))
+        else {
+            return;
+        };
+        match self.elements {
+            Elements::Float64 => bytes.copy_from_slice(&value.to_le_bytes()),
+            // Integer elements keep the low bytes of the value modulo 2^32.
+            _ => bytes.copy_from_slice(&js::int32(value).to_le_bytes()[..size]),
+        }
+    }
 }
 
 /// Variables of a call or of setup, by binding: each declared variable by its symbol, and a
@@ -268,6 +339,8 @@ impl<'ast> Value<'ast> {
             },
             Self::Set(_) => Term::Opaque("set".into()),
             Self::Map(_) => Term::Opaque("map".into()),
+            Self::Buffer(_) => Term::Opaque("buffer".into()),
+            Self::View(_) => Term::Opaque("typed array".into()),
             Self::Symbol(_) => Term::Opaque("symbol".into()),
             Self::Namespace(path) if path.is_empty() => Term::Global("globalThis".into()),
             Self::Namespace(path) => Term::Global(path.to_string()),

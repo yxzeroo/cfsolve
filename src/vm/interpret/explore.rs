@@ -2,13 +2,12 @@
 
 use std::{mem, ptr};
 
-use oxc::ast::ast::Function;
-
 use super::copies::Copies;
 use super::intrinsic;
 use super::plan::Routine;
 use super::run::{Decrypted, Run, Snapshot, Stop};
 use crate::vm::dispatch::Decoded;
+use crate::vm::extract::Handler;
 use crate::vm::output::Path;
 use crate::vm::session::Session;
 use crate::vm::value::{Callable, Value};
@@ -25,7 +24,7 @@ pub(crate) struct Invocation<'session, 'ast> {
     pub pc: u32,
     /// The dispatch key the opcode byte leaves.
     pub key: u8,
-    pub handler: &'ast Function<'ast>,
+    pub handler: Handler<'ast>,
     /// The instance fields the constructor derives from the program.
     pub fields: &'session HashMap<String, Value<'ast>>,
     /// Strings decrypted from the program so far.
@@ -57,16 +56,20 @@ pub(crate) struct Way<'ast> {
 pub(crate) fn explore<'ast>(invocation: &Invocation<'_, 'ast>) -> Option<Ways<'ast>> {
     let session = invocation.session;
     let handler = invocation.handler;
-    let address = intrinsic::address(handler);
+    let address = match handler {
+        Handler::Function(function) => intrinsic::address(function),
+        Handler::Arrow(arrow) => ptr::from_ref(arrow).addr(),
+        Handler::Case { statements, .. } => statements.as_ptr().addr(),
+    };
     // `Run::script` runs these natively or caches them, rather than through a slot plan.
     let special = session.intrinsics.contains_key(&address)
         || session
             .record_decoder
-            .is_some_and(|decoder| ptr::eq(decoder, handler));
+            .is_some_and(|decoder| intrinsic::address(decoder) == address);
     let plan = if special {
         None
     } else {
-        Routine::function(handler)
+        Routine::handler(handler)
             .and_then(|routine| session.compiled.slots(session.script, routine))
     };
     // A run that thaws a shared session object leaves no results; explore again with the
@@ -138,12 +141,21 @@ pub(crate) fn explore<'ast>(invocation: &Invocation<'_, 'ast>) -> Option<Ways<'a
                 }
                 (None, _) => {
                     let mut run = Run::handler(invocation, decisions);
-                    let handler = Callable::Script {
-                        name: None,
-                        function: handler,
-                        scope: None,
+                    let arguments = vec![Value::Machine];
+                    let outcome = match (handler, Routine::handler(handler)) {
+                        (Handler::Function(function), _) => {
+                            let handler = Callable::Script {
+                                name: None,
+                                function,
+                                scope: None,
+                            };
+                            run.invoke(&handler, Value::Undefined, arguments)
+                        }
+                        (_, Some(routine)) => {
+                            run.routine(routine, None, Value::Undefined, arguments)
+                        }
+                        (_, None) => Err(Stop::unsupported("a handler without statements")),
                     };
-                    let outcome = run.invoke(&handler, Value::Undefined, vec![Value::Machine]);
                     (run, outcome, Vec::new())
                 }
             };

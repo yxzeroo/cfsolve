@@ -28,6 +28,7 @@ mod literals;
 mod loops;
 mod memoized_strings;
 mod merged_functions;
+mod object_store;
 mod pipeline;
 mod register_arrays;
 mod removal;
@@ -41,7 +42,7 @@ mod unused_bindings;
 
 pub(crate) use encoded_strings::{Encoded, encode as encode_string, inline_strings};
 pub use pipeline::{Deobfuscated, Unconverged, deobfuscate};
-pub(crate) use pipeline::{decode, deobfuscate_capturing};
+pub(crate) use pipeline::{decode, deobfuscate_reading};
 
 /// Fast hashing for identifier and node maps; no rewrite depends on their iteration order.
 type HashMap<K, V> = rustc_hash::FxHashMap<K, V>;

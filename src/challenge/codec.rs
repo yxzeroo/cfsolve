@@ -1,9 +1,9 @@
-//! Encodes payloads in the session's format, and reads them back.
+//! Encrypts messages in the session's format, and decrypts them.
 //!
-//! Sessions share one algorithm but differ in base64 alphabet, RSA modulus, and key-transform
-//! secret. The serialized JSON, wrapped in spaces, is deflated if that makes it smaller, framed,
-//! padded to whole blocks, and encrypted with XTEA under a key taken from a random seed. The
-//! seed, encrypted with textbook RSA, precedes the ciphertext.
+//! Sessions share one algorithm but differ in RSA modulus and key-transform secret. A serialized
+//! message (see [`super::wire`]), wrapped in spaces, is deflated if that makes it smaller,
+//! framed, padded to whole blocks, and encrypted with XTEA under a key taken from a random seed.
+//! The seed, encrypted with textbook RSA, precedes the ciphertext.
 //!
 //! [`decode_response`] removes the simpler mask applied to POST responses.
 
@@ -11,14 +11,9 @@ use std::{array, iter};
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
-use base64::alphabet::Alphabet;
 use base64::engine::general_purpose::STANDARD;
-use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use flate2::read::DeflateDecoder;
 use num_bigint::BigUint;
-use serde_json::Value;
-
-use crate::js::{self, JsObject};
 
 /// Random seed length, also the RSA-encrypted seed length.
 pub(crate) const SEED_LENGTH: usize = 128;
@@ -26,20 +21,19 @@ pub(crate) const SEED_LENGTH: usize = 128;
 pub(crate) const KEY_LENGTH: usize = 16;
 /// XTEA encrypts 8-byte blocks; the frame is padded to whole blocks.
 const BLOCK_LENGTH: usize = 8;
+/// The spaces on each side of a serialized message.
+const MESSAGE_MARGIN: &[u8] = b"  ";
 /// The frame's leading `fd 01` marker and version.
 const FRAME_MARKER: [u8; 2] = [0xfd, 1];
 /// RSA public exponent used to encrypt seeds in every session.
 pub(crate) const PUBLIC_EXPONENT: u32 = 65_537;
-/// Serialized payloads shorter than this are never compressed.
+/// Messages shorter than this are never compressed.
 const COMPRESSION_THRESHOLD: usize = 128;
 /// XTEA's key schedule constant.
 const DELTA: u32 = 0x9e37_79b9;
 
 #[derive(Clone)]
 pub(crate) struct Codec {
-    /// The 64-character alphabet as the session spells it, kept for export.
-    pub(crate) alphabet_text: String,
-    alphabet: GeneralPurpose,
     pub(crate) modulus: BigUint,
     pub(crate) secret: [u8; KEY_LENGTH],
     /// The seed's first byte, which the encoder fixes to keep the seed below the modulus. Builds
@@ -48,10 +42,9 @@ pub(crate) struct Codec {
 }
 
 impl Codec {
-    /// Requires 64 distinct printable ASCII characters, a modulus exactly as wide as the seed,
-    /// and a seed marker that keeps every seed below the modulus.
+    /// Requires a modulus exactly as wide as the seed, and a seed marker that keeps every seed
+    /// below the modulus.
     pub(crate) fn try_new(
-        alphabet: &str,
         modulus: BigUint,
         secret: [u8; KEY_LENGTH],
         seed_marker: u8,
@@ -66,17 +59,16 @@ impl Codec {
             "seed marker {seed_marker} lets seeds reach the modulus"
         );
         Ok(Self {
-            alphabet_text: alphabet.to_owned(),
-            alphabet: engine(alphabet)?,
             modulus,
             secret,
             seed_marker,
         })
     }
 
+    /// Encrypts a serialized `message` as the bytes of a request body.
     #[must_use]
-    pub(crate) fn encode(&self, payload: &JsObject, mut seed: [u8; SEED_LENGTH]) -> String {
-        let mut frame = frame(payload);
+    pub(crate) fn encode(&self, message: &[u8], mut seed: [u8; SEED_LENGTH]) -> Vec<u8> {
+        let mut frame = frame(&[MESSAGE_MARGIN, message, MESSAGE_MARGIN].concat());
         let padded = frame.len().next_multiple_of(BLOCK_LENGTH);
         let padding = (padded - frame.len()) as u8;
         frame.resize(padded, 0);
@@ -89,7 +81,7 @@ impl Codec {
             padding,
             frame,
         }
-        .encode(&self.alphabet)
+        .bytes()
     }
 }
 
@@ -101,9 +93,8 @@ pub(crate) struct Envelope {
 }
 
 impl Envelope {
-    pub(crate) fn decode(body: &str, engine: &GeneralPurpose) -> Result<Self> {
-        let envelope = engine.decode(body).context("decoding the POST envelope")?;
-        let (wrapped_seed, rest) = envelope
+    pub(crate) fn decode(body: &[u8]) -> Result<Self> {
+        let (wrapped_seed, rest) = body
             .split_first_chunk()
             .context("the POST envelope is shorter than a wrapped seed")?;
         let (&padding, frame) = rest
@@ -126,32 +117,21 @@ impl Envelope {
     }
 
     #[must_use]
-    pub(crate) fn encode(&self, engine: &GeneralPurpose) -> String {
-        engine.encode([&self.wrapped_seed[..], &[self.padding], &self.frame].concat())
+    pub(crate) fn bytes(&self) -> Vec<u8> {
+        [&self.wrapped_seed[..], &[self.padding], &self.frame].concat()
     }
 
     /// Decrypts the frame with the key derived from `seed` and the session's key-transform
-    /// `secret`, and reads its payload.
-    pub(crate) fn payload(
+    /// `secret`, and returns its message.
+    pub(crate) fn open(
         mut self,
         seed: &[u8; SEED_LENGTH],
         secret: &[u8; KEY_LENGTH],
-    ) -> Result<Value> {
+    ) -> Result<Vec<u8>> {
         let key = frame_key(seed, self.padding, secret);
         apply(&mut self.frame, &key, decrypt_block);
         unframe(&self.frame, self.padding)
     }
-}
-
-/// A session's base64 engine. It encodes without padding characters and,
-/// as the challenge server does, decodes with or without them.
-pub(crate) fn engine(alphabet: &str) -> Result<GeneralPurpose> {
-    Ok(GeneralPurpose::new(
-        &Alphabet::new(alphabet).context("session base64 alphabet")?,
-        GeneralPurposeConfig::new()
-            .with_encode_padding(false)
-            .with_decode_padding_mode(DecodePaddingMode::Indifferent),
-    ))
 }
 
 /// Encrypts `seed` with `modulus` using the encoder's textbook RSA.
@@ -187,22 +167,21 @@ fn frame_key(seed: &[u8; SEED_LENGTH], padding: u8, secret: &[u8; KEY_LENGTH]) -
     array::from_fn(|index| seed[start + index] ^ secret[index])
 }
 
-/// Builds a frame containing the `fd 01` marker and version, a compression flag, and the
-/// serialized payload.
-fn frame(payload: &JsObject) -> Vec<u8> {
-    let json = format!(" {} ", js::stringify_object(payload)).into_bytes();
-    if json.len() >= COMPRESSION_THRESHOLD {
-        let compressed = deflate(&json);
-        if compressed.len() < json.len() {
+/// Builds a frame containing the `fd 01` marker and version, a compression flag, and the plain
+/// bytes.
+fn frame(plain: &[u8]) -> Vec<u8> {
+    if plain.len() >= COMPRESSION_THRESHOLD {
+        let compressed = deflate(plain);
+        if compressed.len() < plain.len() {
             return [&FRAME_MARKER[..], &[1], &compressed].concat();
         }
     }
-    [&FRAME_MARKER[..], &[0], &json].concat()
+    [&FRAME_MARKER[..], &[0], plain].concat()
 }
 
-/// Reads a payload from a decrypted frame after removing `padding` zero bytes. Reverses
+/// Reads a message from a decrypted frame after removing `padding` zero bytes. Reverses
 /// [`frame`].
-fn unframe(frame: &[u8], padding: u8) -> Result<Value> {
+fn unframe(frame: &[u8], padding: u8) -> Result<Vec<u8>> {
     use std::io::Read;
 
     let unpadded = frame
@@ -214,27 +193,27 @@ fn unframe(frame: &[u8], padding: u8) -> Result<Value> {
         zeros.iter().all(|&byte| byte == 0),
         "the frame's padding is not zero bytes"
     );
-    let (&flag, payload) = frame
+    let (&flag, plain) = frame
         .strip_prefix(&FRAME_MARKER)
         .context("the frame has no fd 01 marker")?
         .split_first()
         .context("the frame has no compression flag")?;
-    let json = match flag {
-        0 => payload.to_vec(),
+    let plain = match flag {
+        0 => plain.to_vec(),
         1 => {
             let mut inflated = Vec::new();
-            DeflateDecoder::new(payload)
+            DeflateDecoder::new(plain)
                 .read_to_end(&mut inflated)
-                .context("inflating the frame payload")?;
+                .context("inflating the frame")?;
             inflated
         }
         flag => bail!("the frame names no compression {flag}"),
     };
-    let json = json
-        .strip_prefix(b" ")
-        .and_then(|json| json.strip_suffix(b" "))
-        .context("the frame payload is not space-wrapped JSON")?;
-    serde_json::from_slice(json).context("parsing the frame payload")
+    let message = plain
+        .strip_prefix(MESSAGE_MARGIN)
+        .and_then(|message| message.strip_suffix(MESSAGE_MARGIN))
+        .context("the frame's message is not wrapped in spaces")?;
+    Ok(message.to_vec())
 }
 
 const LENGTH_BASES: [usize; 29] = [
@@ -511,26 +490,21 @@ mod tests {
         }
     }
 
-    const ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
     #[test]
     fn rejects_parameters_the_encoding_cannot_use() {
         let modulus = BigUint::from(1u8) << (SEED_LENGTH * 8 - 1);
         let secret = [7; KEY_LENGTH];
-        assert!(Codec::try_new(ALPHABET, modulus.clone(), secret, 3).is_ok());
+        assert!(Codec::try_new(modulus.clone(), secret, 3).is_ok());
         assert!(
-            Codec::try_new(ALPHABET, modulus.clone(), secret, 0x80).is_err(),
+            Codec::try_new(modulus.clone(), secret, 0x80).is_err(),
             "a marker as large as the modulus's top byte lets the seed reach the modulus"
         );
         for bad in [BigUint::ZERO, BigUint::from(3u8), modulus.clone() << 1] {
             assert!(
-                Codec::try_new(ALPHABET, bad, secret, 2).is_err(),
+                Codec::try_new(bad, secret, 2).is_err(),
                 "a zero or narrow modulus would reach modpow or under-size the envelope; a wide \
                  one would overflow it"
             );
-        }
-        for alphabet in [&ALPHABET[1..], "é".repeat(32).as_str(), &"A".repeat(64)] {
-            assert!(Codec::try_new(alphabet, modulus.clone(), secret, 2).is_err());
         }
     }
 

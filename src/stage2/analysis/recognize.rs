@@ -222,7 +222,7 @@ mod tests {
     fn recognizers_need_their_probes_strings() {
         let mut features = reference_probe(Kind::Media);
         assert!(run(Kind::Media, &features, &BTreeSet::new()).is_some());
-        features.retain(|text| !text.starts_with("audio/mp4;"));
+        features.retain(|text| !text.starts_with("audio/"));
         assert!(run(Kind::Media, &features, &BTreeSet::new()).is_none());
         let outputs = owned(&crate::stage2::probes::worker_navigator::OUTPUTS);
         let mut features = reference_probe(Kind::WorkerNavigator);

@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use indexmap::IndexMap;
 use url::Url;
 
+use crate::challenge::wire::Results;
 use crate::js::{JsObject, JsValue, Options, Payload, Window, json};
 use crate::listing::fold::DECODER_CELL;
 use crate::listing::query::Store;
@@ -24,7 +25,7 @@ use crate::vm::{Constant, Effect, Listing, Term};
 use crate::{candidates, challenge};
 
 /// Widget parameters passed to `turnstile.render`, excluding callbacks.
-const RENDER_PARAMETERS: [&str; 8] = [
+const RENDER_PARAMETERS: [&str; 9] = [
     "sitekey",
     "theme",
     "action",
@@ -33,7 +34,11 @@ const RENDER_PARAMETERS: [&str; 8] = [
     "retry",
     "refresh-expired",
     "refresh-timeout",
+    "_cpFb",
 ];
+
+/// The theme rendered for browsers that do not prefer dark pages.
+const LIGHT: &str = "light";
 
 fn literal(value: JsValue) -> Expression {
     Expression::Literal { value }
@@ -71,6 +76,8 @@ pub(crate) struct WidgetProgram {
     pub window: Window,
     /// Payload field receiving the iframe's `aC` through `api.js`'s optional `_acCb` callback.
     pub after_challenge: Option<String>,
+    /// How the program writes the record, if it does so itself.
+    pub results: Option<Results>,
 }
 
 /// How the widget settled, as its callbacks reported it.
@@ -137,6 +144,7 @@ impl WidgetProgram {
             render_call,
             window,
             after_challenge,
+            results: Results::recover(listing).context("reading the layout of the result")?,
         })
     }
 
@@ -181,10 +189,19 @@ impl WidgetProgram {
         )
     }
 
-    pub(crate) fn render_parameters(&self, options: &Options, window: &Window) -> Result<JsObject> {
+    pub(crate) fn render_parameters(
+        &self,
+        options: &Options,
+        window: &Window,
+        prefers_dark: bool,
+    ) -> Result<JsObject> {
         self.render
             .iter()
             .map(|(name, expression)| {
+                if name == "theme" {
+                    let theme = if prefers_dark { "dark" } else { LIGHT };
+                    return Ok((name.clone(), json!(theme)));
+                }
                 let value = resolve(expression, options, window)?
                     .with_context(|| format!("render parameter {name} has no value"))?;
                 Ok((name.clone(), value))
@@ -279,10 +296,9 @@ impl Reader<'_> {
             if !RENDER_PARAMETERS.contains(&store.key.as_str()) {
                 continue;
             }
-            // The program checks the dark-mode preference; the emulated page prefers light, as
-            // headless Chromium does.
+            // The program checks the dark-mode preference, which the session replaces this with.
             let origin = if store.key == "theme" {
-                literal(json!("light"))
+                literal(json!(LIGHT))
             } else {
                 self.origin(store.pc, &store.value)
                     .with_context(|| format!("render parameter {} has no known value", store.key))?
@@ -346,12 +362,21 @@ impl Reader<'_> {
             .context("expiry callback clears no token")?
             .key
             .clone();
-        let success = self.index.function_at(entry("callback")?);
-        ensure!(
-            self.stores_in(success.clone())
-                .any(|store| store.key == token),
-            "success callback writes no token"
+        // Newer programs hand a function that settles the record to a helper that may delay it.
+        let callback = entry("callback")?;
+        let mut settling = vec![self.index.function_at(callback)];
+        settling.extend(
+            self.index
+                .closures_in(self.index.function_at(callback))
+                .map(|function| self.index.function_at(function)),
         );
+        let success = settling
+            .into_iter()
+            .find(|range| {
+                self.stores_in(range.clone())
+                    .any(|store| store.key == token)
+            })
+            .context("success callback writes no token")?;
         let mut finish = Vec::new();
         for function in self.called_functions(success) {
             for store in self.stores_in(self.index.function_at(function)) {

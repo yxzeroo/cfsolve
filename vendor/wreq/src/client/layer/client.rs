@@ -245,6 +245,11 @@ where
             // it returns an error, there's not much else to retry
             .map_err(TrySendError::Nope)?;
 
+        // cfsolve patch: the connection is open. Dropping it here leaves it to later requests.
+        if req.extensions().get::<crate::ConnectOnly>().is_some() {
+            return Err(TrySendError::Nope(e!(Canceled)));
+        }
+
         let uri = req.uri().clone();
 
         if pooled.is_http1() {

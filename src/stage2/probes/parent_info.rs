@@ -41,6 +41,8 @@ pub enum Read {
     OrEmpty { index: usize },
     /// `signals[index] && signals[index].join ? signals[index].join(separator) : ""`.
     Joined { index: usize, separator: String },
+    /// `Array.isArray(signals[index]) ? signals[index] : []`.
+    ArrayOrEmpty { index: usize },
 }
 
 impl Fields {
@@ -58,6 +60,10 @@ impl Fields {
                     let value = element(*index);
                     if js::truthy(&value) { value } else { json!("") }
                 }
+                Read::ArrayOrEmpty { index } => match element(*index) {
+                    items @ JsValue::Array(_) => items,
+                    _ => json!([]),
+                },
                 // Only arrays have `join`, which writes `null` and `undefined` as empty strings.
                 Read::Joined { index, separator } => match element(*index) {
                     JsValue::Array(items) => {
@@ -122,8 +128,9 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
     }
     let mut stores: Vec<(String, (u32, Read))> = stores.into_iter().collect();
     stores.sort_by_key(|(_, (pc, _))| *pc);
+    // The signals' one list, which older builds joined.
     let joined = (stores.iter())
-        .filter(|(_, (_, read))| matches!(read, Read::Joined { .. }))
+        .filter(|(_, (_, read))| matches!(read, Read::Joined { .. } | Read::ArrayOrEmpty { .. }))
         .count();
     if stores.len() < MINIMUM_READS || joined != 1 {
         return None;
@@ -139,6 +146,7 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
 #[derive(Clone, Debug, PartialEq)]
 enum Held {
     Undefined,
+    EmptyArray,
     Text(String),
     Number(f64),
     /// `_cf_chl_opt`.
@@ -177,12 +185,25 @@ impl Facts for Registers {
 }
 
 /// The value `x || ""` when one side holds `x` and the other `""` or `x || ""`.
+///
+/// Likewise the array `x`, or `[]` if it is not one.
 fn either(left: &Held, right: &Held) -> Option<Held> {
+    if let (Held::EmptyArray, Held::Read(option, read))
+    | (Held::Read(option, read), Held::EmptyArray) = (left, right)
+    {
+        return match read {
+            Read::Element { index } | Read::ArrayOrEmpty { index } => Some(Held::Read(
+                option.clone(),
+                Read::ArrayOrEmpty { index: *index },
+            )),
+            _ => None,
+        };
+    }
     let or_empty = |held: &Held| match held {
         Held::Read(option, Read::Element { index } | Read::OrEmpty { index }) => {
             Some(Held::Read(option.clone(), Read::OrEmpty { index: *index }))
         }
-        Held::Read(_, Read::Joined { .. }) => Some(held.clone()),
+        Held::Read(_, Read::Joined { .. } | Read::ArrayOrEmpty { .. }) => Some(held.clone()),
         _ => None,
     };
     match (left, right) {
@@ -245,7 +266,11 @@ fn undefined(
             let equal = held(operand, known, temporaries)? == Held::Undefined;
             Some(equal == (*operator == BinaryOperator::StrictEquality))
         }
-        _ => None,
+        // The probe also tests that there are signals, as `if (signals)`.
+        condition => match held(condition, known, temporaries)? {
+            Held::Signals(_) => Some(true),
+            _ => None,
+        },
     }
 }
 
@@ -255,6 +280,7 @@ fn held(term: &Term, known: &Registers, temporaries: &BTreeMap<usize, Held>) -> 
         Term::Const(Constant::Undefined) => Held::Undefined,
         Term::Const(Constant::String(text)) => Held::Text(text.clone()),
         Term::Const(Constant::Number(number)) => Held::Number(*number),
+        Term::Array(elements) if elements.is_empty() => Held::EmptyArray,
         Term::Reg(register) => known.0.get(register)?.clone(),
         Term::Temp(temporary) => temporaries.get(temporary)?.clone(),
         Term::Get(object, key) => match (held(object), held(key)?) {
@@ -326,7 +352,7 @@ mod tests {
                         separator: "~".into(),
                     },
                 ),
-                ("past".into(), Read::Element { index: 30 }),
+                ("past".into(), Read::Element { index: 31 }),
             ]),
         };
         assert_eq!(

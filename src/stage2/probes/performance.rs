@@ -41,8 +41,10 @@ pub struct Fields {
     pub formats: BTreeMap<String, Format>,
     /// The marker of an entry whose type has no format.
     pub unknown: String,
-    /// Field receiving the full entry when its type has no row format.
+    /// Field receiving an entry whose type has no format, or in later builds just its type.
     pub raw: String,
+    #[serde(default)]
+    pub raw_type: bool,
     /// Prefix combined with the session ray to name the probe's initial mark.
     pub mark_prefix: String,
 }
@@ -134,7 +136,7 @@ impl Fields {
         format!("{}{ray}", self.mark_prefix)
     }
 
-    /// Converts entries to rows by type, copying entries of unknown types whole.
+    /// Converts entries to rows by type, copying entries of unknown types whole or their type.
     pub fn collect(&self, measurement: &Measurement) -> Result<JsObject> {
         let mut projected = Vec::new();
         for entry in &measurement.entries {
@@ -143,7 +145,14 @@ impl Fields {
             let marker = format.map_or(&self.unknown, |format| &format.marker);
             let mut row = JsObject::from_iter([(self.discriminator.clone(), json!(marker))]);
             let Some(format) = format else {
-                row.insert(self.raw.clone(), entry.clone());
+                let raw = if self.raw_type {
+                    entry.get("entryType")
+                } else {
+                    Some(entry)
+                };
+                if let Some(raw) = raw {
+                    row.insert(self.raw.clone(), raw.clone());
+                }
                 projected.push(JsValue::Object(row));
                 continue;
             };
@@ -346,31 +355,30 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
         let Some(pc) = block_row(listing, &rows, target) else {
             continue;
         };
-        let row = &rows[&pc];
         claimed.insert(pc);
-        let (marker, rest) = marked(&row.columns)?;
-        let columns: Vec<(String, Column)> = rest
-            .iter()
-            .filter_map(|write| match &write.value {
-                Known::Ext(Held::Property(property)) => {
-                    Some((write.field.clone(), Column::Property(property.clone())))
-                }
-                Known::Ext(Held::Duration) => Some((write.field.clone(), Column::Duration)),
-                _ => None,
-            })
-            .collect();
-        let marker = marker.to_owned();
-        formats.insert(kind, Format { marker, columns });
+        formats.insert(kind, Format::read(&rows[&pc])?);
     }
-    // The row with no incoming type branch is the fallback. It copies the whole entry.
-    let mut unclaimed = rows.iter().filter(|&(pc, _)| !claimed.contains(pc));
-    let (unknown, raw) = unclaimed.find_map(|(_, row)| {
+    // The rows with no incoming type branch are the fallback, which comes last and copies the
+    // entry or its type, and the row of types tested together: `first-input` and `firstInput`.
+    let mut unclaimed = rows.iter().filter(|&(pc, _)| !claimed.contains(pc)).rev();
+    let ((unknown, raw), raw_type) = unclaimed.find_map(|(_, row)| {
         let (marker, rest) = marked(&row.columns)?;
-        let raw = rest
-            .iter()
-            .find(|write| write.value == Known::Ext(Held::Entry))?;
-        Some((marker.to_owned(), raw.field.clone()))
+        rest.iter().find_map(|write| {
+            let raw_type = match write.value {
+                Known::Ext(Held::Entry) => false,
+                Known::Ext(Held::EntryType) => true,
+                _ => return None,
+            };
+            Some(((marker.to_owned(), write.field.clone()), raw_type))
+        })
     })?;
+    if let (Some((_, row)), None) = (unclaimed.next(), unclaimed.next()) {
+        for kind in ["first-input", "firstInput"] {
+            if probe.strings.has(kind) {
+                formats.insert(kind.to_owned(), Format::read(row)?);
+            }
+        }
+    }
     let mark_prefix = mark_prefix?;
     (!formats.is_empty()).then_some(Fields {
         entries,
@@ -378,6 +386,7 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
         formats,
         unknown,
         raw,
+        raw_type,
         mark_prefix,
     })
 }
@@ -401,6 +410,25 @@ fn block_row(listing: &Listing, rows: &BTreeMap<u32, Row>, target: u32) -> Optio
             return None;
         }
         pc = first.pc;
+    }
+}
+
+impl Format {
+    fn read(row: &Row) -> Option<Self> {
+        let (marker, rest) = marked(&row.columns)?;
+        let columns = rest.iter().filter_map(|write| {
+            let column = match &write.value {
+                Known::Ext(Held::Property(property)) => Column::Property(property.clone()),
+                Known::Ext(Held::EntryType) => Column::Property("entryType".to_owned()),
+                Known::Ext(Held::Duration) => Column::Duration,
+                _ => return None,
+            };
+            Some((write.field.clone(), column))
+        });
+        Some(Self {
+            marker: marker.to_owned(),
+            columns: columns.collect(),
+        })
     }
 }
 

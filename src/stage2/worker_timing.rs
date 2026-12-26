@@ -2,8 +2,7 @@
 //! which direct native execution lacks. Each run draws a random measured sample, reflecting
 //! variation in machine load.
 
-use std::hint;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 
@@ -36,18 +35,6 @@ impl Samples {
     }
 }
 
-/// Waits until `start + delay`, failing if that time is outside the clock's range. Busy-waits
-/// for delays too short for scheduler sleeps to preserve the measured duration.
-pub(super) fn spin_until(start: Instant, delay: Duration) -> Result<()> {
-    let deadline = start
-        .checked_add(delay)
-        .context("worker cost delay is beyond the clock's range")?;
-    while Instant::now() < deadline {
-        hint::spin_loop();
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,12 +50,5 @@ mod tests {
         }
         let samples = Samples::try_new(&[2.5, 2.5], 1000.0, "startup").unwrap();
         assert_eq!(samples.pick().unwrap(), Duration::from_micros(2500));
-    }
-
-    #[test]
-    fn deadlines_beyond_the_clock_are_errors() {
-        let now = Instant::now();
-        assert!(spin_until(now, Duration::MAX).is_err());
-        spin_until(now, Duration::ZERO).unwrap();
     }
 }

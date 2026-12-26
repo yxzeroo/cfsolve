@@ -1,7 +1,5 @@
 # cfsolve
 
-### December 22, 2026 update: no longer maintained.
-
 cfsolve is a Rust library and command line tool that solves Cloudflare Turnstile
 widgets and challenge pages without a headless browser. It returns a Turnstile
 token for widgets or a `cf_clearance` cookie for challenge pages.
@@ -10,29 +8,45 @@ Turnstile widgets can be solved using the page URL, the sitekey, and optionally 
 page's HTML (this should not be required in most cases). Challenge pages require a direct
 fetch or the HTML of the page.
 
-## Sponsor
-
-[![SwiftProxy](sponsor.png)](https://www.swiftproxy.net/?ref=cfsolve)
-
-[Swiftproxy](https://www.swiftproxy.net/?ref=cfsolve) offers 90M+ clean residential IPs across 220+ locations worldwide, with rotating and static residential proxies for cross-region web access, network testing, and location-specific tasks. Supports HTTP(S), SOCKS5, and flexible geo-targeting. Free testing available, with 10% off using code PROXY90.
-
 ## Browser profiles
 
-cfsolve impersonates a specific browser, described by a profile file. One is
-included: `profiles/safari-26-ios.json` (Safari on iPhone).
+cfsolve impersonates a specific browser, described by a profile file. Two are
+included:
+
+| Profile | Browser | Status |
+| --- | --- | --- |
+| `profiles/chrome-159-windows.json` | Chrome 159 on Windows | Works with Cloudflare's build of December 26, 2026 (`17ee31ac63b7`). |
+| `profiles/safari-26-ios.json` | Safari on iPhone | Out of date: its answers predate this build, so loading it fails with `Error::Config`. It needs a new recording. |
+
+A profile holds the details of the device it was recorded on, such as its
+graphics card, fonts, and screen. Sites that use Cloudflare can see that
+everyone using the same file has the same device.
 
 Each profile references recorded responses to the challenge's browser checks,
 stored as JSON in a directory. Keep each profile with its directory when you
 copy. Producing these files requires some manual (or AI) effort though it can
 be greatly aided by solving challenges in a real web browser with the proxy
 set to the address of a running `capture-proxy`, which records the decoded
-payloads sent to Cloudflare. Currently only Safari and Chrome(ium) profile
-types are supported.
+payloads sent to Cloudflare. It keeps each widget's session under `sessions/`
+and each challenge page's own under `pages/`. Currently only Safari and
+Chrome(ium) profile types are supported.
+
+Turn the recordings into a profile's stored answers with the `build_profile`
+example. Recordings after `--also` are other sessions on the same device; their
+timings and memory use are stored too, so that solves vary as a browser does:
+
+```sh
+cargo run --release --example build_profile -- first/capture.json \
+  --also second/capture.json third/capture.json > answers.json
+```
 
 ## Building
 
 You need the Rust version pinned in `rust-toolchain.toml`, plus CMake, a C/C++
 compiler, libclang, and Git (to patch and build BoringSSL).
+
+It builds and solves on Windows and Linux. The code also compiles for Macs with Apple
+silicon, but has not been run on one.
 
 ```sh
 cargo build --release --bin challenge
@@ -42,12 +56,19 @@ cargo build --release --bin challenge
 
 ```sh
 ./target/release/challenge --page 'https://example.com/login' /tmp/solve \
-  --solve --fingerprint profiles/safari-26-ios.json
+  --solve --fingerprint profiles/chrome-159-windows.json
 ```
 
 On success it prints the token (or `cf_clearance=...`) and sends progress
 to stderr. The directory argument holds all requests and responses for
 debugging, so it must be empty or not exist yet.
+
+If Cloudflare asks for the "Verify you are human" checkbox on a widget, cfsolve
+clicks it. On challenge pages Cloudflare rejects most clicks but rarely asks twice, so
+there cfsolve starts over once and only clicks if it is asked again. It also starts
+over once when a session has a check it cannot answer. A page you fetched yourself
+cannot be loaded again, so it gets one attempt. Retry when a solve still fails with
+`Error::Rejected`.
 
 By default it solves the first Turnstile widget on the page, or clears
 the challenge page. To pick one widget when the page has several, pass its
@@ -56,7 +77,7 @@ it fails on a challenge page.
 
 ```sh
 ./target/release/challenge --page 'https://example.com/login' /tmp/solve \
-  --solve --fingerprint profiles/safari-26-ios.json \
+  --solve --fingerprint profiles/chrome-159-windows.json \
   --sitekey 'SITEKEY' --action 'login' --cdata 'CUSTOM_DATA'
 ```
 
@@ -72,6 +93,7 @@ site's real URL.
 | `--action <value>`, `--cdata <value>` | Override the widget's action and cData. This needs `--sitekey`. |
 | `--blank-page` | Skip loading the page. Render the widget on a blank page at the page URL. This needs `--solve` and `--sitekey`. |
 | `--proxy <url>` | Send every request through an `http://`, `https://`, `socks5://`, or `socks5h://` proxy. Put credentials in the URL, as in `socks5h://user:password@host:1080`. |
+| `--trust-ca <cert.pem>` | Trust this certificate instead of the built-in roots, such as `capture-proxy`'s, to record a solve. |
 | `-h`, `--help` | Show help. |
 
 ## Library
@@ -98,7 +120,7 @@ use cfsolve::{Browser, Options, PageSource, Turnstile};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let browser = Browser::read("/path/to/cfsolve/profiles/safari-26-ios.json")?;
+    let browser = Browser::read("/path/to/cfsolve/profiles/chrome-159-windows.json")?;
     let options = Options::default();
 
     let turnstile = Turnstile {
@@ -194,8 +216,31 @@ let options = cfsolve::Options {
 };
 ```
 
+Without a proxy, cfsolve also asks public STUN servers for this machine's address
+over UDP, as a browser's WebRTC does. To save time it asks the servers Cloudflare
+usually names, one of Cloudflare's and two of Google's, before the challenge has
+named any. With a proxy, from `Options` or the environment, it sends none, because
+they would reveal your own address.
+
 Library operations are silent by default. For progress messages and debug files,
 implement `Sink` and set `options.sink` to `Some(Arc::new(your_sink))`.
+
+### Timing
+
+On a desktop PC (Core i9-13900KF), solves took a median of 2.6 s for a widget, 2.9 s
+for one with a checkbox, and 3.2 to 3.7 s for a challenge page. Most of that is waiting
+for the network.
+
+A solve reports how long each step takes in the profile's browser, but does not wait
+that long. It also requests the widget before the page's scripts ask for it, at the
+address they are expected to use, and requests it again if they ask for another. Each
+solve keeps its own clock, so concurrent solves do not affect each other's times.
+
+The exception is a checkbox on a challenge page. Cloudflare rejects a click dated in
+the future there, so cfsolve waits until real time has caught up.
+
+If Cloudflare starts to reject every solve, check this first: it could compare the
+reported times with when the messages arrive.
 
 ### Errors
 
@@ -207,11 +252,22 @@ implement `Sink` and set `options.sink` to `Some(Arc::new(your_sink))`.
 | `Error::Challenged` | You asked for a Turnstile token but got a challenge page. | Yes, after clearing it |
 | `Error::NotChallenged` | You asked for a challenge clearance but there was no challenge. | No |
 | `Error::Config` | Invalid profile or options. | No |
+| `Error::Sink` | Your `Sink` failed to save a file. | No |
 | `Error::Unsupported` | Any other failure, such as a new challenge build or a page with no widget. | No |
 
-## Contributions (new policy as of 2026-11-07)
+## When Cloudflare changes its build
 
-Thank you to everyone who has contributed via pull requests. Unfortunately, there has been a very large volume of them, which I lack the time to meaningfully review. For that reason I would encourage you to fork the project instead. If you think an exception should be made in the mean time, please email me.
+A new build usually shows up as `Error::Unsupported`. These examples work offline on
+the files a solve leaves in its directory, and show which part stopped being
+understood:
+
+| Example | Shows |
+| --- | --- |
+| `vm_status <iframe.deobfuscated.js> <response.decoded.txt>` | How much of the script's virtual machine is recognized. |
+| `prepare_saved <iframe.deobfuscated.js> <iframe URL>` | What the first payload needs from the script. |
+| `analyze_saved <iframe.deobfuscated.js> <response.decoded.txt>` | The probes the first response runs. |
+| `decompile <iframe.deobfuscated.js> <response.decoded.txt>` | That program as pseudocode. |
+| `stack_check <capture.json>...` | Rebuilt call stacks against those a browser recorded. |
 
 ## License
 

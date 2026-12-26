@@ -185,6 +185,7 @@ fn template_function<'t>(template: Script<'t>) -> &'t Function<'t> {
 }
 
 /// Matches `template` against `function` in `script`, including nested function declarations.
+#[cfg(test)]
 pub(super) fn matches<'a>(
     template: &ParsedScript,
     script: Script<'a>,

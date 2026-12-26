@@ -86,7 +86,7 @@
         ],
         "orchestrator_post": [
           "accept: */*",
-          "content-type: text/plain;charset=UTF-8",
+          "content-type: application/octet-stream",
           "sec-fetch-site: same-origin",
           "origin",
           "cf-chl",
@@ -102,7 +102,7 @@
         ],
         "challenge_post": [
           "accept: */*",
-          "content-type: text/plain;charset=UTF-8",
+          "content-type: application/octet-stream",
           "sec-fetch-site: same-origin",
           "origin",
           "cf-chl",
@@ -460,10 +460,6 @@
     },
     "document": {
       "shadow_root": "[null,\"closed\",\"<body></body>\",\"\",4,4,37,\"function attachShadow() {\\n    [native code]\\n}\"]"
-    },
-    "image": {
-      "effective_type": "",
-      "online": true
     },
     "durations": {
       "audio": 23,

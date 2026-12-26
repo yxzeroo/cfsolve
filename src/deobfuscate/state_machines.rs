@@ -93,7 +93,7 @@ impl<'a> Unroll<'_, 'a> {
             _ => return None,
         };
         if analysis.expression_id(&switch.discriminant) != Some(id)
-            || analysis.bindings.references(&id) != 2
+            || analysis.bindings().references(&id) != 2
         {
             return None;
         }

@@ -11,8 +11,9 @@ use crate::js::{JsObject, Window, json};
 use crate::listing::Index;
 use crate::stage2::analysis::recognize::ProbeView;
 use crate::stage2::call_stack::ProbeCalls;
+use crate::stage2::registry::Kind;
 use crate::stage2::vocabulary;
-use crate::vm::Term;
+use crate::vm::{Term, field_name, is_field_name};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Fields {
@@ -74,6 +75,23 @@ fn echo(
         candidates,
     };
     Some((result.clone(), echo))
+}
+
+/// The outputs of a build that numbers its result fields, whose positions do not change. The
+/// listing does not always resolve them.
+fn numbered_echo(features: &[String], header: &BTreeSet<String>) -> (String, Echo) {
+    let candidates = features
+        .iter()
+        .filter(|name| {
+            vocabulary::is_hex_name(name) && !is_field_name(name) && !header.contains(*name)
+        })
+        .cloned()
+        .collect();
+    let echo = Echo {
+        field: field_name(1),
+        candidates,
+    };
+    (field_name(0), echo)
 }
 
 /// Finds the closure called by the probe function at `entry` to construct `new Error()`.
@@ -206,7 +224,12 @@ fn decoded_result_field(features: &[String], header: &BTreeSet<String>) -> Optio
 
 pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
     let (features, header) = (probe.session_features, probe.header);
-    let (result, echo) = match echo(features, &probe.writes.fields, header) {
+    let paired = || {
+        let stack = Kind::from_reference(probe.vocabulary.partner(probe.position)?)?;
+        (stack == Kind::Stack).then(|| numbered_echo(features, header))
+    };
+    let echo = echo(features, &probe.writes.fields, header).or_else(paired);
+    let (result, echo) = match echo {
         Some((result, echo)) => (result, Some(echo)),
         None => {
             let result = result_field(features, header)

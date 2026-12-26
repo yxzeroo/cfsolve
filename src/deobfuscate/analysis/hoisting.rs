@@ -13,6 +13,7 @@
 //! Other scripts can call top-level functions at any time, and any switch case can call
 //! functions declared in another case. For both, only the facts known on entry are used.
 
+use std::collections::BTreeSet;
 use std::mem;
 use std::rc::Rc;
 
@@ -26,6 +27,18 @@ use crate::deobfuscate::{HashMap, ast};
 pub(in crate::deobfuscate) trait Facts: Clone {
     /// Keeps only the facts that also hold in `other`.
     fn meet(&mut self, other: &Self);
+}
+
+/// Facts whose copies share one allocation until one of them changes.
+pub(in crate::deobfuscate) trait SharedFacts: Facts {
+    /// Where the facts are. Copies at the same address hold the same facts.
+    fn address(&self) -> usize;
+}
+
+impl<F: Facts> SharedFacts for Rc<F> {
+    fn address(&self) -> usize {
+        Rc::as_ptr(self).addr()
+    }
 }
 
 impl<V: Clone> Facts for HashMap<Id, V> {
@@ -63,7 +76,7 @@ pub(in crate::deobfuscate) struct Hoisting<F> {
 
 /// A rewrite that tracks facts across hoisted function declarations.
 pub(in crate::deobfuscate) trait Hoisted<'a>: VisitMut<'a> {
-    type Facts: Facts;
+    type Facts: SharedFacts;
 
     fn analysis(&self) -> &Analysis<'a>;
 
@@ -128,15 +141,21 @@ pub(in crate::deobfuscate) fn statements<'a, V: Hoisted<'a>>(
                 .entry(declaration.id)
                 .or_default();
         }
+        let mut positions: HashMap<Id, Vec<usize>> = HashMap::default();
+        for (index, declaration) in declarations.iter().enumerate() {
+            positions.entry(declaration.id).or_default().push(index)
+        }
         for (caller, declaration) in declarations.iter().enumerate() {
             let mut callees = Callees {
                 analysis: visitor.analysis(),
-                declarations: &declarations,
+                declarations: &positions,
                 called: vec![],
             };
             callees.visit_statement(&statements[declaration.position]);
             for callee in callees.called {
-                callers[callee].push(caller)
+                if callers[callee].last() != Some(&caller) {
+                    callers[callee].push(caller)
+                }
             }
         }
     }
@@ -153,8 +172,14 @@ pub(in crate::deobfuscate) fn statements<'a, V: Hoisted<'a>>(
         .map(|declaration| visitor.hoisting().pending.remove(&declaration.id).flatten())
         .collect();
     let exit = visitor.hoisting().facts.clone();
+    // Most declarations share the facts at their callers with others, so each distinct set of
+    // facts is only combined once.
+    let mut combined: HashMap<Vec<usize>, V::Facts> = HashMap::default();
     for (index, declaration) in declarations.iter().enumerate() {
-        let mut facts = None;
+        // In the order they are found, so that the outcome does not depend on their addresses.
+        let mut known: Vec<&V::Facts> = Vec::new();
+        let mut addresses = BTreeSet::new();
+        let mut add = |facts: &'_ V::Facts| addresses.insert(facts.address());
         if list != List::Other {
             let mut seen = vec![false; declarations.len()];
             let mut pending = vec![index];
@@ -162,16 +187,21 @@ pub(in crate::deobfuscate) fn statements<'a, V: Hoisted<'a>>(
                 if mem::replace(&mut seen[current], true) {
                     continue;
                 }
-                if let Some(known) = &direct[current] {
-                    meet(&mut facts, known)
-                }
+                known.extend(direct[current].iter().filter(|facts| add(facts)));
                 pending.extend(&callers[current]);
             }
-            if let Some(known) = reached.get(index) {
-                meet(&mut facts, known)
-            }
+            known.extend(reached.get(index).filter(|facts| add(facts)));
         }
-        visitor.hoisting().facts = facts.unwrap_or_else(|| entry.clone());
+        let facts = combined
+            .entry(addresses.into_iter().collect())
+            .or_insert_with(|| {
+                let mut facts: Option<V::Facts> = None;
+                for known in known {
+                    meet(&mut facts, known)
+                }
+                facts.unwrap_or_else(|| entry.clone())
+            });
+        visitor.hoisting().facts = facts.clone();
         visitor.visit_statement(&mut statements[declaration.position]);
         visitor.hoisting().facts = exit.clone();
     }
@@ -208,17 +238,19 @@ struct Declaration {
 /// Collects the indexes of the declarations a statement can call.
 struct Callees<'b, 'a> {
     analysis: &'b Analysis<'a>,
-    declarations: &'b [Declaration],
+    /// The indexes of each binding's declarations.
+    declarations: &'b HashMap<Id, Vec<usize>>,
     called: Vec<usize>,
 }
 
 impl<'a> Visit<'a> for Callees<'_, 'a> {
     fn visit_identifier_reference(&mut self, reference: &IdentifierReference<'a>) {
-        let id = self.analysis.id(reference);
-        for (index, declaration) in self.declarations.iter().enumerate() {
-            if reference.name == "eval" || id == Some(declaration.id) {
-                self.called.push(index)
-            }
+        if reference.name == "eval" {
+            self.called.extend(self.declarations.values().flatten())
+        } else if let Some(id) = self.analysis.id(reference)
+            && let Some(indexes) = self.declarations.get(&id)
+        {
+            self.called.extend(indexes)
         }
     }
 }

@@ -18,5 +18,16 @@ mod envelope;
 mod outcome;
 pub(crate) mod recognize;
 
+pub(crate) use analyze::results;
 pub use analyze::{Analysis, Artifact, ProbeEvidence, analyze};
 pub use outcome::ProgramOutcome;
+
+/// Describes the program an orchestrator's first response runs, for diagnostics.
+pub fn describe_widget_program(
+    source: &crate::script::Source,
+    program: &[u8],
+) -> anyhow::Result<String> {
+    let listing = source.disassemble(program)?;
+    let program = super::challenge_page::WidgetProgram::recover(&listing)?;
+    Ok(format!("{program:#?}"))
+}

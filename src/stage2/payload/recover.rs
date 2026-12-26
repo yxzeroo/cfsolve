@@ -12,6 +12,7 @@ use crate::candidates;
 use crate::js::{JsValue, json};
 use crate::listing::Index;
 use crate::listing::fold::{self, Frame, Known, PAYLOAD_CELL};
+use crate::stage2::vocabulary;
 use crate::vm::{Constant, Effect, Term};
 
 /// Minimum length of a record's opaque token and input values. Field names run five or six
@@ -514,6 +515,55 @@ impl Written {
     }
 }
 
+/// Instructions that only run when a check of the page fails.
+///
+/// The program writes the outcome of its checks as `checks ? "<passed>" : "<failed>"`, with a hex
+/// name for each. Every check holds in an unmodified page.
+fn failures(index: &Index<'_>) -> BTreeSet<u32> {
+    /// How many instructions a branch has before it holds its name.
+    const LENGTH: usize = 4;
+    let instructions = &index.listing().instructions;
+    // The register that the branch at `pc` puts a hex name in, and the instructions up to there.
+    let named = |mut pc: u32| {
+        let mut passed = Vec::new();
+        while passed.len() < LENGTH {
+            passed.push(pc);
+            let [path] = &instructions.get(&pc)?.paths[..] else {
+                return None;
+            };
+            let register = path.effects.iter().find_map(|effect| match effect {
+                Effect::Set(register, value) => {
+                    let text = index.text(pc, value)?;
+                    vocabulary::is_hex_name(&text).then_some(*register)
+                }
+                _ => None,
+            });
+            if let Some(register) = register {
+                return Some((register, passed));
+            }
+            pc = path.exit.continues_at()?.pc;
+        }
+        None
+    };
+    let mut failures = BTreeSet::new();
+    for instruction in instructions.values() {
+        let branch = |expected: bool| {
+            let mut paths = instruction.paths.iter().filter(|path| {
+                matches!(&path.conditions[..], [(Term::Reg(_), holds)] if *holds == expected)
+            });
+            let target = paths.next()?.exit.continues_at()?;
+            paths.next().is_none().then_some(target.pc)
+        };
+        if let (Some(holds), Some(fails)) = (branch(true), branch(false))
+            && let (Some((passed, _)), Some((failed, skipped))) = (named(holds), named(fails))
+            && passed == failed
+        {
+            failures.extend(skipped);
+        }
+    }
+    failures
+}
+
 /// Folds each function once using values known after setup: common header values and the
 /// global-object register representing `window`.
 pub(in crate::stage2) fn scan(index: &Index<'_>, pool: &str) -> Scan {
@@ -529,12 +579,16 @@ pub(in crate::stage2) fn scan(index: &Index<'_>, pool: &str) -> Scan {
     let mut zeroed: BTreeSet<Vec<String>> = BTreeSet::new();
     // The object last published into the payload cell.
     let mut publication: Option<Publication> = None;
+    let failures = failures(index);
     for (&pc, instruction) in &index.listing().instructions {
         if index.is_entry(pc) || functions.is_empty() {
             frame = setup.clone();
             zeroed.clear();
             publication = None;
             functions.push(FunctionWrites::default());
+        }
+        if failures.contains(&pc) {
+            continue;
         }
         let function = functions
             .last_mut()

@@ -2,7 +2,11 @@
 //! client's fetch measurements to that format. Depending on the build, entries contain rounded-down
 //! phase durations or the original timestamps.
 
-use oxc::ast::ast::{AssignmentTarget, Expression, FunctionBody};
+use oxc::ast::ast::{
+    AssignmentExpression, AssignmentTarget, BindingPattern, Expression, FunctionBody,
+    VariableDeclarator,
+};
+use oxc::ast_visit::{Visit, walk};
 use oxc::syntax::operator::BinaryOperator;
 
 use crate::challenge::expression::{self, BuiltObject, ObjectField};
@@ -121,6 +125,86 @@ pub(super) fn reduction<'a>(
     built
         .iter()
         .find_map(|object| reduced_fields(script, &object.fields, &measured))
+        .or_else(|| literal(script, body))
+}
+
+/// The option holding the list that `body` pushes a summary to: `list = _cf_chl_opt.<option>`,
+/// then `list.push(summary)`.
+pub(super) fn list<'a>(script: Script<'a>, body: &FunctionBody<'a>) -> Option<String> {
+    struct Lists<'a> {
+        script: Script<'a>,
+        options: Vec<(Binding<'a>, String)>,
+        pushed: Vec<Binding<'a>>,
+    }
+    impl<'a> Lists<'a> {
+        fn holds(&mut self, local: Binding<'a>, value: &Expression<'a>) {
+            if let Some(option) = expression::option_key(value) {
+                self.options.push((local, option.to_owned()));
+            }
+        }
+    }
+    impl<'a> Visit<'a> for Lists<'a> {
+        fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
+            if let AssignmentTarget::AssignmentTargetIdentifier(local) = &assignment.left {
+                self.holds(self.script.binding(local), &assignment.right);
+            }
+            walk::walk_assignment_expression(self, assignment);
+        }
+
+        fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
+            if let BindingPattern::BindingIdentifier(local) = &declarator.id
+                && let Some(value) = &declarator.init
+            {
+                self.holds(Binding::Symbol(local.symbol_id()), value);
+            }
+            walk::walk_variable_declarator(self, declarator);
+        }
+
+        fn visit_expression(&mut self, expression: &Expression<'a>) {
+            if let Some((Expression::Identifier(list), [_])) = ast::method_call(expression, "push")
+            {
+                self.pushed.push(self.script.binding(list));
+            }
+            walk::walk_expression(self, expression);
+        }
+    }
+    let mut lists = Lists {
+        script,
+        options: Vec::new(),
+        pushed: Vec::new(),
+    };
+    lists.visit_function_body(body);
+    let Lists {
+        options, pushed, ..
+    } = lists;
+    let mut listed = options
+        .into_iter()
+        .filter(|(local, _)| pushed.contains(local));
+    listed.next().map(|(_, option)| option)
+}
+
+/// The first object literal in `body` that summarizes an entry, wherever it is.
+fn literal<'a>(script: Script<'a>, body: &FunctionBody<'a>) -> Option<Vec<(String, Measure)>> {
+    struct Literals<'a> {
+        script: Script<'a>,
+        found: Option<Vec<(String, Measure)>>,
+    }
+    impl<'a> Visit<'a> for Literals<'a> {
+        fn visit_expression(&mut self, expression: &Expression<'a>) {
+            if self.found.is_none()
+                && let Some(fields) = expression::object_fields(expression)
+            {
+                self.found = reduced_fields(self.script, &fields, &[]);
+            }
+            walk::walk_expression(self, expression);
+        }
+    }
+    let mut literals = Literals {
+        script,
+        found: None,
+    };
+    literals.visit_function_body(body);
+    literals.found
 }
 
 /// Recognizes a reduced entry when it has enough fields, includes the resource name, and uses

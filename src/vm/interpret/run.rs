@@ -7,12 +7,14 @@ use std::hash::Hash;
 use std::mem;
 use std::rc::Rc;
 
+use oxc::ast::ast::Function;
 use oxc::syntax::operator::{BinaryOperator, UnaryOperator};
 
 use super::builtin;
 use super::copies::{self, Copies, Fork};
 use super::explore::Invocation;
 use super::frozen::{self, Frozen};
+use super::string_factory::STRING_FACTORY;
 use crate::js::ast::{Binding, Script};
 use crate::vm::output::{Constant, Effect, Exit, Path, Position, Term};
 use crate::vm::session::Session;
@@ -34,6 +36,14 @@ impl<'ast> Stop<'ast> {
 
     pub(super) fn unsupported(reason: &str) -> Box<Self> {
         Box::new(Self::Unsupported(reason.to_owned()))
+    }
+
+    /// Why evaluation stopped, for messages.
+    pub(super) fn reason(self) -> String {
+        match self {
+            Self::Throw(value) => format!("it throws {}", value.expr()),
+            Self::Unsupported(reason) => reason,
+        }
     }
 }
 
@@ -383,6 +393,35 @@ impl<'ast, 'session> Run<'ast, 'session> {
         run
     }
 
+    /// Sets a local of the constructor, or forgets it if its value is unknown.
+    pub(in crate::vm) fn set_local(&mut self, binding: Binding<'ast>, value: Option<Value<'ast>>) {
+        match value {
+            Some(value) => self.declare(binding, value),
+            None => {
+                self.frame_mut()
+                    .own_scope()
+                    .borrow_mut()
+                    .variables
+                    .remove(&binding);
+            }
+        }
+    }
+
+    /// Sets a field the constructor assigns.
+    pub(in crate::vm) fn construct_field(&mut self, name: &str, value: Value<'ast>) {
+        self.set_field(name.to_owned(), value);
+    }
+
+    /// Returns the instance fields this run set or read.
+    pub(in crate::vm) fn take_fields(&mut self) -> HashMap<String, Value<'ast>> {
+        mem::take(&mut self.fields)
+    }
+
+    /// The function declared beside the class that `binding` refers to.
+    pub(in crate::vm) fn declared(&self, binding: Binding<'ast>) -> Option<&'ast Function<'ast>> {
+        self.session.function(binding)
+    }
+
     /// The script whose code the run interprets.
     pub(in crate::vm) fn source(&self) -> Script<'ast> {
         self.session.script
@@ -567,6 +606,13 @@ impl<'ast, 'session> Run<'ast, 'session> {
         if let Binding::Symbol(symbol) = binding
             && let Some(&function) = self.session.functions.get(&symbol)
         {
+            if self
+                .session
+                .string_factory
+                .is_some_and(|factory| std::ptr::eq(factory, function))
+            {
+                return Ok(Value::symbolic(Term::Global(STRING_FACTORY.to_owned())));
+            }
             let mut values = self.session.function_values.borrow_mut();
             let value = values.entry(symbol).or_insert_with(|| {
                 Value::function(Callable::Script {

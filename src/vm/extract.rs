@@ -7,10 +7,10 @@ use std::ptr;
 use anyhow::{Context, Result, bail, ensure};
 use oxc::ast::AstKind;
 use oxc::ast::ast::{
-    Argument as CallArgument, AssignmentExpression, AssignmentTarget, BindingIdentifier,
+    ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, BindingIdentifier,
     BindingPattern, CallExpression, Class, ClassElement, Expression, FormalParameters, Function,
-    FunctionBody, IdentifierReference, MemberExpression, MethodDefinitionKind, Statement,
-    SwitchStatement,
+    FunctionBody, IdentifierReference, MemberExpression, MethodDefinitionKind, NewExpression,
+    Statement, SwitchStatement,
 };
 use oxc::ast_visit::{Visit, walk};
 use oxc::semantic::{ScopeFlags, SymbolId};
@@ -34,65 +34,148 @@ pub(super) struct Found<'a> {
 }
 
 /// Finds the VM from its one program runner: the class the runner constructs, the run function
-/// it calls, and the function body declaring both.
+/// it starts, and the function body declaring both.
 pub(super) fn find<'a>(script: Script<'a>) -> Result<Found<'a>> {
     let runner = candidates::exactly_one(runners(script), "program runner")?;
-    // The declaration of `reference` and its parent.
-    let declaration = |reference: &IdentifierReference<'_>| {
-        let symbol = script
-            .symbol(reference)
-            .with_context(|| format!("the runner's {} is global", reference.name))?;
-        let node = script.scoping.symbol_declaration(symbol);
-        anyhow::Ok((script.nodes.kind(node), script.nodes.parent_kind(node)))
-    };
-    let (AstKind::Class(class), AstKind::FunctionBody(body)) = declaration(runner.class)? else {
-        bail!("the runner constructs no class declared directly in a function");
-    };
-    let (AstKind::Function(run), AstKind::FunctionBody(beside)) = declaration(runner.run)? else {
-        bail!("the runner calls no function declared directly in a function");
-    };
-    ensure!(
-        ptr::eq(body, beside),
-        "the run function is not declared beside the VM class"
-    );
+    let functions = functions(&runner.body.statements);
     let pc = convert::position(runner.pc).context("the runner starts at no program position")?;
     let key = convert::byte(runner.key).context("the runner starts with no dispatch key")?;
     Ok(Found {
-        body,
-        class,
-        run,
+        body: runner.body,
+        class: runner.class,
+        run: unwrapped(script, &functions, runner.run),
         entry: Position::new(pc, key),
     })
 }
 
-/// Collects the statements that run before the VM's scope is entered, both at script level and
-/// in each enclosing function: at each level, the statements before the one containing `body`.
-pub(super) fn prelude<'a>(
+/// Follows functions that only pass their parameters on, such as one that swaps the current
+/// machine around the call: `function enter(m, pc, key, cells) { ... return run(m, pc, key,
+/// cells); ... }`.
+fn unwrapped<'a>(
     script: Script<'a>,
-    body: &'a FunctionBody<'a>,
-) -> Vec<&'a Statement<'a>> {
-    let mut enclosing: Vec<&'a [Statement<'a>]> = script
+    functions: &HashMap<SymbolId, &'a Function<'a>>,
+    mut function: &'a Function<'a>,
+) -> &'a Function<'a> {
+    // Each step moves to another function, so more steps than functions would be a cycle.
+    for _ in 0..functions.len() {
+        let Some(parameters) = parameters(&function.params) else {
+            break;
+        };
+        let mut calls = Calls::of(script, function);
+        calls.retain(|call| {
+            call.arguments.len() == parameters.len()
+                && call
+                    .arguments
+                    .iter()
+                    .zip(&parameters)
+                    .all(|(argument, parameter)| {
+                        let argument = ast::argument_expression(argument);
+                        script.refers_to(argument, parameter.symbol_id())
+                    })
+        });
+        let [call] = calls[..] else {
+            break;
+        };
+        let Some(&inner) = callee(script, call).and_then(|symbol| functions.get(&symbol)) else {
+            break;
+        };
+        function = inner;
+    }
+    function
+}
+
+/// The binding `call` calls by name.
+fn callee(script: Script<'_>, call: &CallExpression<'_>) -> Option<SymbolId> {
+    match call.callee.without_parentheses() {
+        Expression::Identifier(name) => script.symbol(name),
+        _ => None,
+    }
+}
+
+/// The calls a function contains, including those in nested functions, in source order.
+struct Calls<'a> {
+    script: Script<'a>,
+    found: Vec<&'a CallExpression<'a>>,
+}
+
+impl<'a> Calls<'a> {
+    fn of(script: Script<'a>, function: &'a Function<'a>) -> Vec<&'a CallExpression<'a>> {
+        let mut calls = Self {
+            script,
+            found: Vec::new(),
+        };
+        calls.visit_function(function, ScopeFlags::Function);
+        calls.found
+    }
+}
+
+impl<'a> Visit<'a> for Calls<'a> {
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        self.found
+            .push(self.script.lend(call, AstKind::as_call_expression));
+        walk::walk_call_expression(self, call);
+    }
+}
+
+/// A step of the code that runs before the VM's scope is entered.
+#[derive(Clone, Copy)]
+pub(crate) enum Prelude<'a> {
+    Statement(&'a Statement<'a>),
+    /// Binds a parameter of an enclosing function that is called where it is written, as in
+    /// `(function(parameter) { ... })(argument)`.
+    Parameter(&'a BindingIdentifier<'a>, &'a Expression<'a>),
+}
+
+/// Collects what runs before the VM's scope is entered, both at script level and in each
+/// enclosing function: at each level, the function's parameters, then the statements before the
+/// one containing `body`.
+pub(super) fn prelude<'a>(script: Script<'a>, body: &'a FunctionBody<'a>) -> Vec<Prelude<'a>> {
+    let mut enclosing: Vec<(Option<&'a Function<'a>>, &'a [Statement<'a>])> = script
         .nodes
         .ancestor_kinds(body.node_id.get())
         .filter_map(|kind| match kind {
-            AstKind::Function(function) => function.body.as_deref(),
+            AstKind::Function(function) => Some((function, function.body.as_deref()?)),
             _ => None,
         })
-        .filter(|enclosing| !ptr::eq(*enclosing, body))
-        .map(|enclosing| &enclosing.statements[..])
+        .filter(|(_, enclosing)| !ptr::eq(*enclosing, body))
+        .map(|(function, enclosing)| (Some(function), &enclosing.statements[..]))
         .collect();
-    enclosing.push(&script.program.body);
+    enclosing.push((None, &script.program.body));
     let mut prelude = Vec::new();
-    for statements in enclosing.into_iter().rev() {
+    for (function, statements) in enclosing.into_iter().rev() {
+        prelude.extend(function.into_iter().flat_map(|function| {
+            called_in_place(script, function)
+                .into_iter()
+                .flat_map(|call| call.arguments.iter().enumerate())
+                .filter_map(|(index, argument)| {
+                    let parameter = parameter(&function.params, index)?;
+                    Some(Prelude::Parameter(parameter, argument.as_expression()?))
+                })
+        }));
         let Some(index) = statements
             .iter()
             .position(|statement| statement.span().contains_inclusive(body.span))
         else {
             break;
         };
-        prelude.extend(&statements[..index]);
+        prelude.extend(statements[..index].iter().map(Prelude::Statement));
     }
     prelude
+}
+
+/// The call of a function expression that is called where it is written.
+fn called_in_place<'a>(
+    script: Script<'a>,
+    function: &'a Function<'a>,
+) -> Option<&'a CallExpression<'a>> {
+    let mut ancestors = script.nodes.ancestor_kinds(function.node_id.get());
+    let call = ancestors.find(|kind| !matches!(kind, AstKind::ParenthesizedExpression(_)))?;
+    let AstKind::CallExpression(call) = call else {
+        return None;
+    };
+    matches!(call.callee.without_parentheses(),
+        Expression::FunctionExpression(callee) if ptr::eq(&**callee, function))
+    .then_some(call)
 }
 
 /// Functions declared beside the class: handlers and their helpers.
@@ -132,6 +215,25 @@ pub(super) fn parameter<'a>(
         BindingPattern::BindingIdentifier(name) if parameter.initializer.is_none() => Some(name),
         _ => None,
     }
+}
+
+/// Every parameter with its default value, if each is a plain identifier: no pattern or rest.
+pub(super) fn defaulted_parameters<'a>(
+    parameters: &'a FormalParameters<'a>,
+) -> Option<Vec<(&'a BindingIdentifier<'a>, Option<&'a Expression<'a>>)>> {
+    if parameters.rest.is_some() {
+        return None;
+    }
+    parameters
+        .items
+        .iter()
+        .map(|parameter| match &parameter.pattern {
+            BindingPattern::BindingIdentifier(name) => {
+                Some((&**name, parameter.initializer.as_deref()))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// The number of parameters, including a rest parameter.
@@ -181,6 +283,19 @@ pub(super) struct RunFunction<'ast> {
     pub program: String,
     pub accessors: Accessors<'ast>,
     pub dispatch: DispatchLoop<'ast>,
+}
+
+/// An opcode's handler, called with the machine.
+#[derive(Clone, Copy)]
+pub(crate) enum Handler<'ast> {
+    Function(&'ast Function<'ast>),
+    /// `(machine) => { ... }`, which handlers that read no `this` or `arguments` can use.
+    Arrow(&'ast ArrowFunctionExpression<'ast>),
+    /// The statements of a case in the dispatch loop, which takes the machine first.
+    Case {
+        dispatch: &'ast Function<'ast>,
+        statements: &'ast [Statement<'ast>],
+    },
 }
 
 /// The register file's reader, `read(registers, index)`, and writer,
@@ -360,7 +475,7 @@ pub(super) fn run_function<'a>(
 }
 
 /// Finds the first call in the run function whose first argument is the machine and whose target
-/// contains a dispatch switch.
+/// calls handlers.
 struct DispatchCall<'functions, 'a> {
     script: Script<'a>,
     functions: &'functions HashMap<SymbolId, &'a Function<'a>>,
@@ -378,7 +493,7 @@ impl<'a> Visit<'a> for DispatchCall<'_, 'a> {
             && let Expression::Identifier(callee) = &call.callee
             && let Some(symbol) = self.script.symbol(callee)
             && let Some(&function) = self.functions.get(&symbol)
-            && first_switch_in(function).is_some()
+            && dispatched(function).is_some()
         {
             self.found = Some((
                 function,
@@ -438,27 +553,52 @@ pub(super) fn this_field<'a>(expression: &Expression<'a>) -> Option<&'a str> {
 }
 
 /// Finds the string decryption function the register reader `read(registers, index)` calls as
-/// `decrypt(registers.<values>[index])`.
+/// `decrypt(registers.<values>[index])`, or with a local holding that value.
 pub(super) fn record_decoder<'a>(script: Script<'a>, read: &'a Function<'a>) -> Option<SymbolId> {
     /// Matches `<decoder>(<registers>.<values>[<index>])`.
     struct Decoders<'a> {
         script: Script<'a>,
         registers: SymbolId,
         index: SymbolId,
+        /// Locals assigned `<registers>.<values>[<index>]`.
+        values: Vec<Binding<'a>>,
         found: Vec<Binding<'a>>,
     }
 
+    impl<'a> Decoders<'a> {
+        /// Whether `expression` is `<registers>.<values>[<index>]`.
+        fn is_value(&self, expression: &Expression<'a>) -> bool {
+            let Some(MemberExpression::ComputedMemberExpression(member)) =
+                expression.as_member_expression()
+            else {
+                return false;
+            };
+            self.script.refers_to(&member.expression, self.index)
+                && member
+                    .object
+                    .as_member_expression()
+                    .is_some_and(|values| self.script.refers_to(values.object(), self.registers))
+        }
+    }
+
     impl<'a> Visit<'a> for Decoders<'a> {
+        fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
+            if let AssignmentTarget::AssignmentTargetIdentifier(name) = &assignment.left
+                && self.is_value(&assignment.right)
+            {
+                self.values.push(self.script.binding(name));
+            }
+            walk::walk_assignment_expression(self, assignment);
+        }
+
         fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
             if let Expression::Identifier(callee) = &call.callee
                 && let [argument] = &call.arguments[..]
-                && let Some(member) = ast::argument_expression(argument).as_member_expression()
-                && member
-                    .object()
-                    .as_member_expression()
-                    .is_some_and(|values| self.script.refers_to(values.object(), self.registers))
-                && let MemberExpression::ComputedMemberExpression(member) = member
-                && self.script.refers_to(&member.expression, self.index)
+                && let argument = ast::argument_expression(argument)
+                && (self.is_value(argument)
+                    || argument
+                        .get_identifier_reference()
+                        .is_some_and(|name| self.values.contains(&self.script.binding(name))))
             {
                 self.found.push(self.script.binding(callee));
             }
@@ -470,6 +610,7 @@ pub(super) fn record_decoder<'a>(script: Script<'a>, read: &'a Function<'a>) -> 
         script,
         registers: parameter(&read.params, 0)?.symbol_id(),
         index: parameter(&read.params, 1)?.symbol_id(),
+        values: Vec::new(),
         found: Vec::new(),
     };
     decoders.visit_function(read, ScopeFlags::Function);
@@ -479,19 +620,92 @@ pub(super) fn record_decoder<'a>(script: Script<'a>, read: &'a Function<'a>) -> 
     Some(decoder)
 }
 
-/// Extracts opcode and handler pairs from `case <opcode>: <handler>(<machine>); break;`.
+/// Extracts each opcode's handler from the dispatch loop: from the array it indexes with the opcode,
+/// `table = [<handler>, ...]`, where a handler is a function or names one declared beside the
+/// class, or from the cases of its switch. Opcodes the build does not use share a function that
+/// only throws; those are left out.
 pub(super) fn handlers<'a>(
     script: Script<'a>,
+    statements: &'a [Statement<'a>],
     functions: &HashMap<SymbolId, &'a Function<'a>>,
     dispatch: &DispatchLoop<'a>,
-) -> Result<HashMap<u8, &'a Function<'a>>> {
-    let switch = first_switch_in(dispatch.function).context("the dispatch loop has no switch")?;
-    let machine = dispatch.machine();
-    let is_machine = |argument: &CallArgument<'_>| {
-        argument.as_expression().is_some_and(|argument| {
-            machine.is_some_and(|machine| script.refers_to(argument, machine))
-        })
-    };
+) -> Result<HashMap<u8, Handler<'a>>> {
+    let dispatched = dispatched(dispatch.function).context("the dispatch loop calls no handler")?;
+    let machine = dispatch
+        .machine()
+        .context("the dispatch loop takes no machine")?;
+    match dispatched.handlers {
+        Handlers::Table {
+            table, argument, ..
+        } => {
+            ensure!(
+                script.refers_to(argument, machine),
+                "the dispatch loop does not pass its handlers only the machine"
+            );
+            table_handlers(script, statements, functions, table)
+        }
+        Handlers::Cases(switch) => {
+            ensure!(
+                dispatch.arguments.first() == Some(&Argument::Machine),
+                "the dispatch loop does not take the machine first"
+            );
+            case_handlers(script, functions, dispatch.function, switch, machine)
+        }
+    }
+}
+
+fn table_handlers<'a>(
+    script: Script<'a>,
+    statements: &'a [Statement<'a>],
+    functions: &HashMap<SymbolId, &'a Function<'a>>,
+    table: &IdentifierReference<'a>,
+) -> Result<HashMap<u8, Handler<'a>>> {
+    let table = script.binding(table);
+    let tables = statements.iter().filter_map(|statement| match statement {
+        Statement::ExpressionStatement(statement) => match &statement.expression {
+            Expression::AssignmentExpression(assignment)
+                if let AssignmentTarget::AssignmentTargetIdentifier(name) = &assignment.left
+                    && script.binding(name) == table
+                    && let Expression::ArrayExpression(table) = &assignment.right =>
+            {
+                Some(&**table)
+            }
+            _ => None,
+        },
+        _ => None,
+    });
+    let table = candidates::exactly_one(tables, "handler table")?;
+    let mut handlers = HashMap::default();
+    for (opcode, element) in table.elements.iter().enumerate() {
+        let opcode = u8::try_from(opcode).context("the handler table has over 256 entries")?;
+        let function = match element.as_expression() {
+            Some(Expression::FunctionExpression(function)) => &**function,
+            Some(Expression::ArrowFunctionExpression(arrow)) => {
+                handlers.insert(opcode, Handler::Arrow(arrow));
+                continue;
+            }
+            Some(Expression::Identifier(name)) => script
+                .symbol(name)
+                .and_then(|symbol| functions.get(&symbol).copied())
+                .with_context(|| format!("no handler function {}", name.name))?,
+            _ => bail!("handler {opcode} is not a function"),
+        };
+        if !only_throws(function) {
+            handlers.insert(opcode, Handler::Function(function));
+        }
+    }
+    Ok(handlers)
+}
+
+/// Reads `case <opcode>: <statements> break;`. A case that only calls a declared function with
+/// the machine is that function.
+fn case_handlers<'a>(
+    script: Script<'a>,
+    functions: &HashMap<SymbolId, &'a Function<'a>>,
+    dispatch: &'a Function<'a>,
+    switch: &'a SwitchStatement<'a>,
+    machine: SymbolId,
+) -> Result<HashMap<u8, Handler<'a>>> {
     let mut handlers = HashMap::default();
     for case in &switch.cases {
         let Some(test) = &case.test else { continue };
@@ -499,68 +713,175 @@ pub(super) fn handlers<'a>(
             bail!("a dispatch case is not a number");
         };
         let opcode = convert::byte(opcode.value).context("a dispatch case is not an opcode")?;
-        let call = case
-            .consequent
-            .iter()
-            .find_map(|statement| match statement {
-                Statement::ExpressionStatement(statement) => match &statement.expression {
-                    Expression::CallExpression(call) => Some(call),
-                    _ => None,
-                },
-                _ => None,
-            })
-            .with_context(|| format!("dispatch case {opcode} calls no handler"))?;
-        let Expression::Identifier(name) = &call.callee else {
-            bail!("dispatch case {opcode} calls no named handler");
+        let statements = match &case.consequent[..] {
+            [statements @ .., Statement::BreakStatement(jump)] if jump.label.is_none() => {
+                statements
+            }
+            _ => bail!("dispatch case {opcode} does not end with a break"),
         };
-        let function = script
-            .symbol(name)
-            .and_then(|symbol| functions.get(&symbol))
-            .with_context(|| format!("no handler function {}", name.name))?;
-        ensure!(
-            matches!(&call.arguments[..], [argument] if is_machine(argument)),
-            "dispatch case {opcode} does not pass {} only the machine",
-            name.name
-        );
-        let previous = handlers.insert(opcode, *function);
+        let called = match statements {
+            [Statement::ExpressionStatement(statement)] => match &statement.expression {
+                Expression::CallExpression(call)
+                    if matches!(&call.arguments[..], [argument]
+                        if script.refers_to(ast::argument_expression(argument), machine)) =>
+                {
+                    callee(script, call).and_then(|symbol| functions.get(&symbol).copied())
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let handler = match called {
+            Some(function) => Handler::Function(function),
+            None => Handler::Case {
+                dispatch,
+                statements,
+            },
+        };
+        let previous = handlers.insert(opcode, handler);
         ensure!(previous.is_none(), "opcode {opcode} has two dispatch cases");
     }
     Ok(handlers)
 }
 
-/// Finds the first dispatch switch in the body of `function`.
-fn first_switch_in<'a>(function: &'a Function<'a>) -> Option<&'a SwitchStatement<'a>> {
+/// The numbers of the sandbox's operations that create array and object literals:
+/// `sandbox[<number>] = function() { return create(<kind>); }`, with kind 0 for arrays, which
+/// have a `length`, and 1 for objects. Returns each number with whether it creates an array.
+pub(super) fn sandbox_literals(script: Script<'_>) -> HashMap<u32, bool> {
+    script
+        .nodes
+        .iter()
+        .filter_map(|node| {
+            let assignment = node.kind().as_assignment_expression()?;
+            let AssignmentTarget::ComputedMemberExpression(target) = &assignment.left else {
+                return None;
+            };
+            let number = convert::position(ast::number(&target.expression)?)?;
+            let Expression::FunctionExpression(function) = &assignment.right else {
+                return None;
+            };
+            if parameter_count(&function.params) != 0 {
+                return None;
+            }
+            let [Statement::ReturnStatement(returned)] = &function.body.as_deref()?.statements[..]
+            else {
+                return None;
+            };
+            let (_, [kind]) = ast::direct_call(returned.argument.as_ref()?)? else {
+                return None;
+            };
+            match ast::number(ast::argument_expression(kind))? {
+                0.0 => Some((number, true)),
+                1.0 => Some((number, false)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Whether calling `function` can only throw.
+fn only_throws(function: &Function<'_>) -> bool {
     function
         .body
-        .as_deref()?
-        .statements
-        .iter()
-        .find_map(first_switch)
+        .as_deref()
+        .is_some_and(|body| matches!(&body.statements[..], [Statement::ThrowStatement(_)]))
 }
 
-/// Finds the first dispatch `switch`; both dispatch loops use the same form.
-fn first_switch<'a>(statement: &'a Statement<'a>) -> Option<&'a SwitchStatement<'a>> {
-    match statement {
-        Statement::SwitchStatement(switch) => Some(switch),
-        Statement::BlockStatement(block) => block.body.iter().find_map(first_switch),
-        Statement::WhileStatement(looping) => first_switch(&looping.body),
-        Statement::IfStatement(branch) => {
-            first_switch(&branch.consequent).or_else(|| first_switch(branch.alternate.as_ref()?))
+/// How a dispatch loop runs the handler of the opcode it decoded.
+pub(super) struct Dispatched<'a> {
+    /// The loop's statements before it, which decode the opcode and try the fast path.
+    pub before: &'a [Statement<'a>],
+    pub opcode: &'a Expression<'a>,
+    pub handlers: Handlers<'a>,
+}
+
+pub(super) enum Handlers<'a> {
+    /// `(0, <table>[<opcode>])(<argument>);`
+    Table {
+        call: &'a CallExpression<'a>,
+        table: &'a IdentifierReference<'a>,
+        argument: &'a Expression<'a>,
+    },
+    /// `switch (<opcode>) { case <number>: ... }`
+    Cases(&'a SwitchStatement<'a>),
+}
+
+/// Finds the last handler call or switch in a `while` loop directly in the body of `function`.
+pub(super) fn dispatched<'a>(function: &'a Function<'a>) -> Option<Dispatched<'a>> {
+    let body = function.body.as_deref()?;
+    body.statements.iter().find_map(|statement| {
+        let Statement::WhileStatement(looping) = statement else {
+            return None;
+        };
+        let Statement::BlockStatement(block) = &looping.body else {
+            return None;
+        };
+        let (index, (opcode, handlers)) = block
+            .body
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, statement)| Some((index, handler_call(statement)?)))?;
+        Some(Dispatched {
+            before: &block.body[..index],
+            opcode,
+            handlers,
+        })
+    })
+}
+
+fn handler_call<'a>(statement: &'a Statement<'a>) -> Option<(&'a Expression<'a>, Handlers<'a>)> {
+    let statement = match statement {
+        Statement::SwitchStatement(switch) => {
+            return Some((&switch.discriminant, Handlers::Cases(switch)));
         }
-        Statement::TryStatement(attempt) => attempt.block.body.iter().find_map(first_switch),
-        _ => None,
-    }
+        Statement::ExpressionStatement(statement) => statement,
+        _ => return None,
+    };
+    let Expression::CallExpression(call) = &statement.expression else {
+        return None;
+    };
+    let callee = match call.callee.without_parentheses() {
+        Expression::SequenceExpression(sequence) => sequence.expressions.last()?,
+        callee => callee,
+    };
+    let Expression::ComputedMemberExpression(handler) = callee else {
+        return None;
+    };
+    let (Expression::Identifier(table), [argument]) = (&handler.object, &call.arguments[..]) else {
+        return None;
+    };
+    let argument = ast::argument_expression(argument);
+    let handlers = Handlers::Table {
+        call,
+        table,
+        argument,
+    };
+    Some((&handler.expression, handlers))
 }
 
-/// The program runner, installed by
-/// `<global>.<name> = function(p) { return <run>(new <Class>(p), pc, key, []); }`.
+/// The program runner, found from the one place that constructs the VM class and starts it:
+///
+/// ```js
+/// <global>.<name> = (function(...) {
+///     class Machine { ... }
+///     function run(machine, pc, key, cells) { ... }
+///     function launch(program, ...) {
+///         machine = new Machine(program, ...);
+///         ... run(machine, 0, 13, cells) ...
+///     }
+///     return function(program, ...) { return launch(program, ...); };
+/// })(...);
+/// ```
+///
+/// The launching function can also be the installed one itself.
 struct Runner<'ast> {
     /// The global property the runner is installed under. The name is random.
     name: &'ast str,
-    /// The run function.
-    run: &'ast IdentifierReference<'ast>,
-    /// The VM class.
-    class: &'ast IdentifierReference<'ast>,
+    /// The function body declaring the class and the run function.
+    body: &'ast FunctionBody<'ast>,
+    run: &'ast Function<'ast>,
+    class: &'ast Class<'ast>,
     /// Initial program counter from the source.
     pc: f64,
     /// Initial dispatch key from the source.
@@ -568,56 +889,84 @@ struct Runner<'ast> {
 }
 
 impl<'ast> Runner<'ast> {
-    fn installed_by(assignment: &'ast AssignmentExpression<'ast>) -> Option<Self> {
-        let target = assignment.left.as_member_expression()?;
-        if matches!(target.object(), Expression::Super(_)) {
-            return None;
-        }
-        let Expression::FunctionExpression(function) = &assignment.right else {
-            return None;
+    fn constructing(
+        script: Script<'ast>,
+        machine: &'ast NewExpression<'ast>,
+    ) -> impl Iterator<Item = Self> + use<'ast> {
+        let found = || {
+            let (AstKind::Class(class), AstKind::FunctionBody(body)) =
+                declaration(script, machine.callee.get_identifier_reference()?)?
+            else {
+                return None;
+            };
+            let mut functions = script
+                .nodes
+                .ancestor_kinds(machine.node_id.get())
+                .filter_map(|kind| kind.as_function());
+            let launch = functions.next()?;
+            let name =
+                script
+                    .nodes
+                    .ancestor_kinds(launch.node_id.get())
+                    .find_map(|kind| match kind {
+                        AstKind::AssignmentExpression(assignment) => {
+                            let target = assignment.left.as_member_expression()?;
+                            (!matches!(target.object(), Expression::Super(_)))
+                                .then(|| ast::member_str(target))?
+                        }
+                        _ => None,
+                    })?;
+            Some((class, body, launch, name))
         };
-        let body = function.body.as_deref()?;
-        if !body.directives.is_empty() {
-            return None;
-        }
-        let [Statement::ReturnStatement(returned)] = after_bare_declarations(&body.statements)
-        else {
-            return None;
-        };
-        let (run, [machine, pc, key, _]) = ast::direct_call(returned.argument.as_ref()?)? else {
-            return None;
-        };
-        let (
-            Expression::NewExpression(machine),
-            Expression::NumericLiteral(pc),
-            Expression::NumericLiteral(key),
-        ) = (
-            ast::argument_expression(machine),
-            ast::argument_expression(pc),
-            ast::argument_expression(key),
-        )
-        else {
-            return None;
-        };
-        let Expression::Identifier(class) = &machine.callee else {
-            return None;
-        };
-        Some(Self {
-            name: ast::member_str(target)?,
-            run,
-            class,
-            pc: pc.value,
-            key: key.value,
-        })
+        found()
+            .into_iter()
+            .flat_map(move |(class, body, launch, name)| {
+                Calls::of(script, launch)
+                    .into_iter()
+                    .filter_map(move |call| {
+                        let [_, pc, key, _] = &call.arguments[..] else {
+                            return None;
+                        };
+                        let (Expression::NumericLiteral(pc), Expression::NumericLiteral(key)) =
+                            (ast::argument_expression(pc), ast::argument_expression(key))
+                        else {
+                            return None;
+                        };
+                        let callee = call.callee.get_identifier_reference()?;
+                        let (AstKind::Function(run), AstKind::FunctionBody(beside)) =
+                            declaration(script, callee)?
+                        else {
+                            return None;
+                        };
+                        ptr::eq(body, beside).then_some(Self {
+                            name,
+                            body,
+                            run,
+                            class,
+                            pc: pc.value,
+                            key: key.value,
+                        })
+                    })
+            })
     }
+}
+
+/// The declaration of `reference` and its parent.
+fn declaration<'a>(
+    script: Script<'a>,
+    reference: &IdentifierReference<'_>,
+) -> Option<(AstKind<'a>, AstKind<'a>)> {
+    let node = script.scoping.symbol_declaration(script.symbol(reference)?);
+    Some((script.nodes.kind(node), script.nodes.parent_kind(node)))
 }
 
 /// Every program runner the script installs.
 fn runners<'a>(script: Script<'a>) -> impl Iterator<Item = Runner<'a>> {
-    script.nodes.iter().filter_map(|node| match node.kind() {
-        AstKind::AssignmentExpression(assignment) => Runner::installed_by(assignment),
-        _ => None,
-    })
+    script
+        .nodes
+        .iter()
+        .filter_map(|node| node.kind().as_new_expression())
+        .flat_map(move |machine| Runner::constructing(script, machine))
 }
 
 /// Returns the installed program runner's name if exactly one exists (see [`Runner`]).
@@ -635,20 +984,6 @@ pub(crate) fn calls_runner(call: &CallExpression<'_>, name: &str) -> bool {
                 && ast::member_str(member) == Some(name)
         }),
     }
-}
-
-/// Skips leading `var x;` declarations. Deobfuscation removes helper objects used to calculate
-/// `run` arguments but may leave their declarations.
-fn after_bare_declarations<'b, 'a>(statements: &'b [Statement<'a>]) -> &'b [Statement<'a>] {
-    let start = statements
-        .iter()
-        .position(|statement| {
-            !matches!(statement, Statement::VariableDeclaration(declaration)
-                if !declaration.kind.is_using()
-                    && declaration.declarations.iter().all(|declarator| declarator.init.is_none()))
-        })
-        .unwrap_or(statements.len());
-    &statements[start..]
 }
 
 #[cfg(test)]
@@ -671,6 +1006,7 @@ mod tests {
         for runner in [
             "return run(new M(p), 0, 238, []);",
             "var a; var b, c; return run(new M(p), 0, 238, []);",
+            "var a = g(); return run(new M(p), 0, 238, []);",
         ] {
             let source = vm(runner);
             assert_eq!(
@@ -679,10 +1015,9 @@ mod tests {
                 "{source}"
             );
         }
-        let source = vm("var a = g(); return run(new M(p), 0, 238, []);");
         assert!(
-            entry_of(&source).is_err(),
-            "a body that does more than return is not the entry"
+            entry_of(&vm("return run(new M(p), 0);")).is_err(),
+            "a call without an entry is not the entry"
         );
         let source = "function f(O) { class M {} O.vlJM8 = function(p) { return run(new M(p), 0, 238, []); }; } function run(m, pc, key, cells) {}";
         assert!(
@@ -695,8 +1030,10 @@ mod tests {
     fn names_the_runner_its_callers_call() {
         let parsed = ParsedScript::parse(
             "t",
-            "O.vlJM8 = function(p) { return run(new M(p), 0, 238, []); }; \
-             O.other = function(p) { return run(M(p), 0, 238, []); }; O.vlJM8('a'); vlJM8('b');",
+            "(function () { class M {} function run(m, pc, key, cells) {} \
+             O.vlJM8 = function(p) { return run(new M(p), 0, 238, []); }; \
+             O.other = function(p) { return run(M(p), 0, 238, []); }; })(); \
+             O.vlJM8('a'); vlJM8('b');",
         )
         .expect("test script must parse");
         let script = parsed.script();
@@ -708,7 +1045,7 @@ mod tests {
             .iter()
             .filter_map(|statement| match statement {
                 Statement::ExpressionStatement(statement) => match &statement.expression {
-                    Expression::CallExpression(call) => Some(&**call),
+                    Expression::CallExpression(call) if !call.arguments.is_empty() => Some(&**call),
                     _ => None,
                 },
                 _ => None,

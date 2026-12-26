@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use oxc::syntax::operator::BinaryOperator;
 
-use super::builtin::{self, Builtin};
+use super::builtin::{self, Builtin, SANDBOX};
 use super::run::{Evaluation, Run, Stop};
 use super::semantics;
 use crate::js;
@@ -150,6 +150,14 @@ impl<'ast> Run<'ast, '_> {
                 },
                 _ => return Err(unsupported("machine member", key)),
             },
+            // Handlers reach the sandbox's operations by number.
+            Value::Namespace(path) if **path == SANDBOX => {
+                let operation = index.and_then(convert::position).and_then(|number| {
+                    let literal = self.session.literals.get(&number).copied();
+                    literal.or_else(|| builtin::sandbox_operation(number))
+                });
+                Value::function(Callable::Builtin(operation.unwrap_or(Builtin::Sandbox)))
+            }
             // A page's realm has the same builtins; only the document differs.
             Value::Namespace(path) => match name {
                 Some("document") if path.is_empty() => Value::Undefined,
@@ -190,6 +198,7 @@ impl<'ast> Run<'ast, '_> {
                     Value::function(Callable::Builtin(Builtin::CharCodeAt))
                 }
                 (None, Some("repeat")) => Value::function(Callable::Builtin(Builtin::Repeat)),
+                (None, Some("split")) => Value::function(Callable::Builtin(Builtin::Split)),
                 (None, Some(method)) if STRING_MEMBERS.contains(&method) => {
                     return Err(Stop::unsupported(&format!("string method {method}")));
                 }
@@ -207,6 +216,18 @@ impl<'ast> Run<'ast, '_> {
                         .map_or(Value::Undefined, |(_, value)| value.clone())
                 })
                 .ok_or_else(|| unsupported("object key", key))?,
+            Value::Buffer(buffer) => match name {
+                Some("byteLength") => Value::Number(buffer.borrow().len() as f64),
+                _ => return Err(unsupported("buffer member", key)),
+            },
+            Value::View(view) => match (index.or_else(|| key_index(name?)), name) {
+                (Some(index), _) => convert::index(index)
+                    .and_then(|index| view.get(index))
+                    .map_or(Value::Undefined, Value::Number),
+                (None, Some("length")) => Value::Number(view.len() as f64),
+                (None, Some("buffer")) => Value::Buffer(view.buffer.clone()),
+                _ => return Err(unsupported("typed array member", key)),
+            },
             Value::Map(_) => name
                 .and_then(|name| builtin::method("Map.prototype", name))
                 .ok_or_else(|| unsupported("map member", key))?,
@@ -317,6 +338,13 @@ impl<'ast> Run<'ast, '_> {
                 }
                 elements[index] = value;
             }
+            Value::View(view) => {
+                let index = key.number().and_then(convert::index);
+                let (Some(index), Some(number)) = (index, value.number()) else {
+                    return Err(unsupported("typed array element", key));
+                };
+                view.set(index, number);
+            }
             Value::Object(properties) => {
                 let existing = key
                     .with_property(|name| {
@@ -381,7 +409,9 @@ impl<'ast> Run<'ast, '_> {
             Member::Integer => Value::Number(1.0),
             Member::Pc => self.register_value(layout.pc),
             Member::Key => self.register_value(layout.key),
-            Member::OtherPc | Member::OtherKey => Value::Undefined,
+            Member::OtherPc | Member::OtherKey | Member::Guard => Value::Undefined,
+            // No register has this index.
+            Member::GuardIndex => Value::Number(-1.0),
             Member::PcIndex => Value::Number(f64::from(layout.pc)),
             Member::KeyIndex => Value::Number(f64::from(layout.key)),
             Member::Values => Value::RegisterSlots(Slots::Values),
@@ -472,7 +502,6 @@ const STRING_MEMBERS: &[&str] = &[
     "search",
     "slice",
     "small",
-    "split",
     "startsWith",
     "strike",
     "sub",

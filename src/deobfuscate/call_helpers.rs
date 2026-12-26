@@ -89,7 +89,7 @@ impl<'a> Restore<'_, 'a> {
             Some(id) => (id, receiver),
             None => {
                 let (id, value) = self.analysis.assignment(receiver)?;
-                let bindings = &self.analysis.bindings;
+                let bindings = &self.analysis.bindings();
                 let unread = bindings.references(&id) == 1 && !bindings.is_mapped_parameter(&id);
                 (id, if unread { value } else { receiver })
             }

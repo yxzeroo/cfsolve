@@ -4,6 +4,8 @@
 //! until final hygiene. Read and write counts are recollected from the current tree after each
 //! change.
 
+use std::cell::OnceCell;
+
 use oxc::allocator::{Allocator, CloneIn, GetAllocator};
 use oxc::ast::ast::{
     AssignmentTarget, BindingIdentifier, Expression, IdentifierReference, Program,
@@ -31,7 +33,7 @@ pub(super) mod unconditional;
 
 use bindings::Bindings;
 
-use super::ast;
+use super::{HashMap, ast};
 
 /// A binding identity. Unresolved globals use the first reference to their spelling, which lets
 /// helpers assigned to globals participate without inventing symbols.
@@ -69,7 +71,10 @@ impl Id {
 pub(super) struct Analysis<'a> {
     pub ast: AstBuilder<'a>,
     pub scoping: Scoping,
-    pub bindings: Bindings,
+    /// The binding uses of the current tree, unless it changed since they were collected.
+    bindings: Option<Bindings>,
+    /// How many symbols have each name, counted when a name is first looked up.
+    names: OnceCell<HashMap<String, usize>>,
 }
 
 impl<'a> Analysis<'a> {
@@ -77,8 +82,16 @@ impl<'a> Analysis<'a> {
         Self {
             ast: AstBuilder::new(allocator),
             scoping,
-            bindings: Bindings::default(),
+            bindings: None,
+            names: OnceCell::new(),
         }
+    }
+
+    /// The binding uses of the current tree. A step that reads them must say so in the pipeline.
+    pub(super) fn bindings(&self) -> &Bindings {
+        self.bindings
+            .as_ref()
+            .expect("the bindings are collected for each step that reads them")
     }
 
     pub(super) fn id(&self, reference: &IdentifierReference<'_>) -> Option<Id> {
@@ -163,17 +176,41 @@ impl<'a> Analysis<'a> {
         allocator.alloc(node.clone_in_with_semantic_ids(allocator))
     }
 
+    /// Discards the binding uses, which a rewrite of the tree has changed.
+    pub(super) fn changed(&mut self) {
+        self.bindings = None
+    }
+
     /// Recollects uses from the rewritten tree while keeping the original binding identities.
     pub(super) fn refresh(&mut self, program: &Program<'a>) {
-        self.bindings = Bindings::collect(program, &self.scoping)
+        if self.bindings.is_none() {
+            self.bindings = Some(Bindings::collect(program, &self.scoping))
+        }
     }
 
     /// Checks whether a symbol or an unresolved global already uses `name`.
     fn is_name_taken(&self, name: &str) -> bool {
-        self.scoping
-            .symbol_ids()
-            .any(|symbol| self.scoping.symbol_name(symbol) == name)
+        let names = self.names.get_or_init(|| {
+            let mut names = HashMap::default();
+            for symbol in self.scoping.symbol_ids() {
+                let name = self.scoping.symbol_name(symbol).to_owned();
+                *names.entry(name).or_default() += 1;
+            }
+            names
+        });
+        names.get(name).is_some_and(|&symbols| symbols > 0)
             || self.scoping.root_unresolved_references().contains_key(name)
+    }
+
+    /// Changes the spelling of `symbol` to `name`.
+    pub(super) fn rename(&mut self, symbol: SymbolId, name: Ident<'a>) {
+        if let Some(names) = self.names.get_mut() {
+            if let Some(symbols) = names.get_mut(self.scoping.symbol_name(symbol)) {
+                *symbols -= 1;
+            }
+            *names.entry(name.to_string()).or_default() += 1;
+        }
+        self.scoping.set_symbol_name(symbol, name);
     }
 
     /// Returns the first of `base_1`, `base_2`, and so on that no symbol or global uses.
@@ -206,6 +243,9 @@ impl<'a> Analysis<'a> {
         scope: ScopeId,
         span: Span,
     ) -> BindingIdentifier<'a> {
+        if let Some(names) = self.names.get_mut() {
+            *names.entry(name.to_owned()).or_default() += 1;
+        }
         let name = Ident::from_str_in(name, &self.ast);
         let symbol = self.scoping.create_symbol(
             span,

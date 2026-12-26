@@ -199,7 +199,7 @@ impl<'a> Visit<'a> for Decoders<'_, 'a> {
 
 pub(super) fn run<'a>(program: &mut Program<'a>, analysis: &mut Analysis<'a>) -> bool {
     let mut decoders = decoders(program, analysis);
-    decoders.retain(|id, _| analysis.bindings.is_written_once(id));
+    decoders.retain(|id, _| analysis.bindings().is_written_once(id));
     let mut inline = Inline {
         analysis,
         decoders: &decoders,

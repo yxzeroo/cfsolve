@@ -1,6 +1,7 @@
 //! Builds the recovered DOM tree, applies configured mutations, and joins the titles of the
 //! ancestors containing each queried pair.
 
+use std::collections::BTreeMap;
 use std::iter;
 
 use anyhow::{Context, Result, bail};
@@ -11,6 +12,8 @@ use crate::js::{JsObject, json};
 use crate::listing;
 use crate::stage2::analysis::recognize::ProbeView;
 use crate::stage2::reference;
+use crate::stage2::vocabulary;
+use crate::vm::Term;
 
 /// Configuration decoded from the program's string table, using single-letter keys.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -67,6 +70,10 @@ pub struct Config {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Fields {
     pub config: Config,
+    /// What each of the probe's checks of the browser's DOM reports when it passes, in order.
+    /// Builds before 17ee31ac63b7 have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passed: Vec<String>,
 }
 
 #[derive(Default)]
@@ -157,10 +164,15 @@ impl Fields {
                 .expect("the root contains both elements");
             result.push_str(ancestor.value().title);
         }
-        Ok(JsObject::from_iter([(
-            reference::DOM_MUTATION_RESULT.to_owned(),
-            json!(result),
-        )]))
+        let mut fields =
+            JsObject::from_iter([(reference::DOM_MUTATION_RESULT.to_owned(), json!(result))]);
+        if !self.passed.is_empty() {
+            fields.insert(
+                reference::DOM_MUTATION_CHECKS.to_owned(),
+                json!(self.passed),
+            );
+        }
+        Ok(fields)
     }
 }
 
@@ -181,7 +193,31 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
         let decoded = listing::decode_string(text, probe.pool).ok()?;
         serde_json::from_str(&decoded).ok()
     })?;
-    Some(Fields { config })
+    Some(Fields {
+        config,
+        passed: passed_checks(probe),
+    })
+}
+
+/// Reads the names that `check(passed, failed, test)` calls return for tests that pass.
+fn passed_checks(probe: &ProbeView<'_>) -> Vec<String> {
+    let index = probe.index;
+    let mut checks = BTreeMap::new();
+    for &pc in &index.reachable(probe.entry) {
+        for effect in index.listing().instructions[&pc].effects() {
+            if let Some((_, [passed, failed, test])) = effect.call()
+                && let (Some(passed), Some(failed)) =
+                    (index.text(pc, passed), index.text(pc, failed))
+                && [&passed, &failed]
+                    .into_iter()
+                    .all(|name| vocabulary::is_hex_name(name))
+                && let Some((_, Term::Closure { arity: 0, .. })) = index.dereference(pc, test)
+            {
+                checks.insert(pc, passed);
+            }
+        }
+    }
+    checks.into_values().collect()
 }
 
 #[cfg(test)]
@@ -228,7 +264,10 @@ mod tests {
     #[test]
     fn native_tree_reproduces_a_browser_session() {
         let config: Config = serde_json::from_str(r##"{"n": [{"t": "div", "e": "mrkcd10", "c": ["KoJlT10", "KoJlT11", "KoJlT12", "KoJlT13", "KoJlT14"], "p": null}, {"t": "div", "e": "mrkcd11", "c": ["KoJlT15", "KoJlT16"], "p": ".KoJlT13"}, {"t": "span", "e": "mrkcd12", "c": ["KoJlT17", "KoJlT18"], "p": ".KoJlT16"}, {"t": "div", "e": "mrkcd13", "c": ["KoJlT19", "KoJlT110"], "p": ".KoJlT18"}], "i": [{"k": 0, "s": null, "v": ".KoJlT16{font-family:'IBAdK71'}"}, {"k": 2, "s": ".KoJlT16", "v": null}, {"k": 0, "s": null, "v": ".KoJlT19{font-family:'IBAdK75'}"}, {"k": 0, "s": null, "v": ".KoJlT16 .KoJlT16{font-family:'IBAdK70'}"}, {"k": 1, "s": ".KoJlT14", "v": "root"}, {"k": 0, "s": null, "v": ".KoJlT18{font-family:'IBAdK73'}"}, {"k": 0, "s": null, "v": ".KoJlT16 .KoJlT18{font-family:'IBAdK72'}"}, {"k": 1, "s": ".KoJlT16", "v": "mNtX20"}, {"k": 2, "s": ".KoJlT14", "v": null}, {"k": 2, "s": ".KoJlT19", "v": null}, {"k": 0, "s": null, "v": ".KoJlT18 .KoJlT19{font-family:'IBAdK74'}"}, {"k": 2, "s": ".KoJlT18", "v": null}, {"k": 1, "s": "#mrkcd12", "v": "mNtX21"}, {"k": 1, "s": ".KoJlT110", "v": "mNtX22"}], "l": [{"a": ".KoJlT13", "b": ".KoJlT15"}, {"a": ".KoJlT15", "b": ".KoJlT12"}, {"a": ".KoJlT110", "b": "#mrkcd11"}, {"a": ".KoJlT19", "b": "#mrkcd13"}, {"a": ".KoJlT18", "b": ".KoJlT17"}]}"##).unwrap();
-        let fields = Fields { config };
+        let fields = Fields {
+            config,
+            passed: Vec::new(),
+        };
         assert_eq!(fields.selectors().len(), 3 + 8 + 10);
         assert_eq!(
             fields.collect().unwrap()[reference::DOM_MUTATION_RESULT],

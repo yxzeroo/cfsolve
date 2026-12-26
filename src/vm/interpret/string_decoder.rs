@@ -5,264 +5,126 @@
 //! with a BLAKE3 keystream. Interpreting it dominates string decryption, which every handler run
 //! that loads a string constant needs.
 //!
-//! The decoder, its MAC and keystream functions must match [`DECODER`], [`MAC`] and
-//! [`KEYSTREAM`] (see [`super::pattern`]), the functions they call must be the recognized
-//! mixer and BLAKE3 compression intrinsics, and the session values they read must be the
-//! character table, `Array`, and bound `charCodeAt` and `repeat` they are in known builds.
-//! Each call also resolves every binding as the interpreter would. Records outside what the native
+//! Builds spell the decoder differently and change its constants, but not its steps. The native
+//! version reads the constants from the functions the decoder uses, then encrypts sample strings
+//! and accepts the script's decoder only if it decrypts them all. Records outside what the native
 //! version reproduces exactly, including every record the script would reject, are interpreted.
 
 use std::collections::BTreeSet;
-use std::ptr;
 
-use oxc::ast::ast::Function;
+use oxc::ast::ast::{
+    ArrayExpression, BinaryExpression, Expression, Function, IdentifierReference, Statement,
+};
+use oxc::ast_visit::{Visit, walk};
+use oxc::semantic::{ScopeFlags, SymbolId};
+use oxc::syntax::operator::BinaryOperator;
 
-use super::builtin::Builtin;
-use super::formula::{Formula, Input};
+use super::copies::Copies;
 use super::intrinsic::{self, Counter, Intrinsic};
 use super::mix32::Mix32;
-use super::pattern;
 use super::run::Run;
+use crate::candidates;
 use crate::js;
-use crate::js::ast::Binding;
-use crate::vm::convert;
+use crate::js::ast::{self, Script};
 use crate::vm::session::Session;
 use crate::vm::value::{Callable, JsString, Value};
+use crate::vm::{convert, extract};
 
-/// `decoder(record)`: `record` is `[program, offset, length, b3, b4, key]`.
-const DECODER: &str = "
-function decoder(record) {
-    var bytes, offset, length, key, seed, block, count, text, keystream, index, value;
-    bytes = record[0];
-    offset = record[1];
-    length = record[2];
-    key = record[5];
-    seed = $mix(offset);
-    block = [$c_block, offset, length, 0, 0, 0, 0, record[4] << 8 | record[3], 0, 0, 0, 0, 0, 0, 0, 0];
-    count = 0;
-    for (; count < 16; count++) {
-        block[3 + (count >>> 2)] |= read(count) << 8 * (count & 3);
-    }
-    count = read(16) << 8 | read(17);
-    if (count > length) throw Error();
-    key = [key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7]];
-    $compress(key, block, 0, 32, 27);
-    block = new $array(count);
-    text = ``;
-    index = 0;
-    for (; index < 4; index++) {
-        text += $table[255 & key[0] >>> index * 8];
-    }
-    index = 0;
-    for (; index < count; index++) {
-        value = read(18 + index);
-        block[index] = value;
-        text += $table[value];
-    }
-    index = 8 + 2 * text.length;
-    text = $mac(text, index, 0, ((index - 1) / 1024 | 0) + 1, true, key, true);
-    index = 0;
-    value = 0;
-    for (; value < 16; value++) {
-        index |= read(18 + length + value) ^ text[value >>> 2] >>> 8 * (value & 3) & 255;
-    }
-    if (index) throw Error();
-    text = ``;
-    index = 0;
-    for (; index < count; index++) {
-        if ((31 & index) === 0) {
-            keystream = $keystream(key, index >>> 5);
-        }
-        text += $table[block[index] ^ keystream[index >>> 2 & 7] >>> (index & 3) * 8 & 255];
-    }
-    return text + $repeat(`\\0`, length - count);
-    function read(position) {
-        var mixed;
-        mixed = seed + 2654435769 * position | 0;
-        return $e_read;
-    }
-}";
+/// Set in a record's flags if its string is as long as its text, without NUL padding.
+const UNPADDED: i32 = 65_536;
 
-/// `mac(text, length, chunk, chunks, root, key, keyed)`: the keyed BLAKE3 hash of `length`
-/// bytes, eight zero bytes then `text` as UTF-16BE, starting at 1024-byte chunk `chunk`.
-const MAC: &str = "
-function mac(text, length, chunk, chunks, root, key, keyed) {
-    var left, flags;
-    var state;
-    state = key ? [key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7]] : [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225];
-    flags = key ? 16 : 0;
-    if (chunks > 1) {
-        var half;
-        half = 1;
-        for (; 2 * half < chunks; half *= 2);
-        left = $self(text, length, chunk, half, false, key, keyed);
-        text = $self(text, length, chunk + half, chunks - half, false, key, keyed);
-        $compress(state, [left[0], left[1], left[2], left[3], left[4], left[5], left[6], left[7], text[0], text[1], text[2], text[3], text[4], text[5], text[6], text[7]], 0, 64, (root ? 8 : 0) | (flags | 4));
-        return state;
-    }
-    left = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    chunks = chunk * 1024;
-    length = chunks + 1024 < length ? chunks + 1024 : length;
-    key = chunks;
-    for (; key < length; key += 64) {
-        half = 0;
-        for (; half < 16; half++) {
-            let position = key / 2 + 2 * half - 4, word = 0;
-            if (position < 0) {
-                word = keyed ? 0 : half === 0 ? $c_prefix0 : $c_prefix1;
-            } else {
-                if (position < text.length) {
-                    word = $code(text, position) << 16 | (position + 1 < text.length ? $code(text, position + 1) : 0);
-                }
-            }
-            left[half] = (word & 255) << 24 | (word & 65280) << 8 | word >>> 8 & 65280 | word >>> 24;
-        }
-        half = key + 64 >= length;
-        $compress(state, left, chunk, half ? length - key : 64, flags | (chunks === key ? 1 : 0) | (half ? 2 : 0) | (half && root ? 8 : 0));
-    }
-    return state;
-}";
+/// Bytes a record stores before its ciphertext: the header the key is derived from, and the
+/// length of the text.
+const PREFIX: usize = 18;
 
-/// `keystream(key, counter)`: one 32-byte keystream block.
-const KEYSTREAM: &str = "
-function keystream(key, counter) {
-    key = [key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7]];
-    $compress(key, [$c_stream, counter, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0, 8, 27);
-    return key;
-}";
-
-/// A recognized decoder: the bindings it reads, the functions they must resolve to, and its
-/// constants.
-pub(crate) struct StringDecoder<'ast> {
+/// A decoder's constants.
+#[derive(Clone, Copy)]
+pub(crate) struct StringDecoder {
     mixer: Mix32,
-    /// Bindings resolving to script functions: the decoder's callees and the binary helpers
-    /// declared beside the class that its match inlined.
-    functions: Vec<NamedFunction<'ast>>,
-    /// Inlined binary helpers that are session bindings.
-    bound_helpers: Vec<NamedFunction<'ast>>,
-    table: Binding<'ast>,
-    array: Binding<'ast>,
-    repeat: Binding<'ast>,
-    code: Binding<'ast>,
+    /// Subtracted from every program byte before it is unmasked.
+    shift: u8,
+    /// The first word of the block the record key is derived from.
     block: f64,
-    /// A program byte's value, from `bytes`, `offset`, `position`, `record` and `mixed`.
-    read: Formula<usize>,
+    /// The first word of each keystream block.
     stream: f64,
+    order: Order,
+    /// The function the decoder passes the parts of a record to, in builds with such a function.
+    pub(super) unpacker: Option<Unpacker>,
 }
 
-struct NamedFunction<'ast> {
-    binding: Binding<'ast>,
-    function: &'ast Function<'ast>,
+/// A function that takes a record's elements one by one, as `decode(record, measure) { return
+/// unpack(record[0], record[1], ..., measure, ...); }` calls it. If it is to `measure`, it returns
+/// the length of the text instead.
+#[derive(Clone, Copy)]
+pub(super) struct Unpacker {
+    /// See [`intrinsic::address`].
+    pub address: usize,
+    /// What each argument is: an element of the record, or `None` for whether to measure.
+    arguments: [Option<usize>; 8],
 }
 
-impl<'ast> StringDecoder<'ast> {
-    /// Recognizes the session's record decoder.
-    pub(crate) fn recognize(session: &Session<'ast>) -> Option<Self> {
-        let decoder = session.record_decoder?;
+impl Unpacker {
+    /// Finds the function `decoder` passes a record on to.
+    fn of<'ast>(session: &Session<'ast>, decoder: &'ast Function<'ast>) -> Option<Self> {
         let script = session.script;
-        let helpers = pattern::binary_helpers(session);
-        let captures = pattern::matches(&pattern::template(DECODER), script, decoder, &helpers)?;
-        // Functions resolve through bindings first.
-        let function = |binding: Binding<'ast>| {
-            if session.bindings.contains_key(&binding) {
-                return None;
-            }
-            session.function(binding)
-        };
-        let mix = captures.name("$mix")?;
-        let compress = captures.name("$compress")?;
-        let mac = captures.name("$mac")?;
-        let keystream = captures.name("$keystream")?;
-        let mix_function = function(mix)?;
-        let compress_function = function(compress)?;
-        let mac_function = function(mac)?;
-        let keystream_function = function(keystream)?;
-        let native = |function| {
-            session
-                .intrinsics
-                .get(&intrinsic::address(function))
-                .copied()
-        };
-        let Some(Intrinsic::Mix32(mixer)) = native(mix_function) else {
+        let parameters = extract::parameters(&decoder.params)?;
+        let [record, measure] = parameters[..] else {
             return None;
         };
-        let Some(Intrinsic::Blake3Compress) = native(compress_function) else {
+        let [Statement::ReturnStatement(returned)] = &decoder.body.as_deref()?.statements[..]
+        else {
             return None;
         };
-        let mac_captures =
-            pattern::matches(&pattern::template(MAC), script, mac_function, &helpers)?;
-        let stream_captures = pattern::matches(
-            &pattern::template(KEYSTREAM),
-            script,
-            keystream_function,
-            &helpers,
-        )?;
-        if mac_captures.name("$self")? != mac
-            || mac_captures.name("$compress")? != compress
-            || stream_captures.name("$compress")? != compress
-        {
-            return None;
-        }
-        let table = captures.name("$table")?;
-        let array = captures.name("$array")?;
-        let repeat = captures.name("$repeat")?;
-        let code = mac_captures.name("$code")?;
-        // Values the decoder reads are session bindings, not functions or builtins.
-        if ![table, array, repeat, code]
+        let (callee, passed) = ast::direct_call(returned.argument.as_ref()?)?;
+        let arguments: Vec<Option<usize>> = passed
             .iter()
-            .all(|binding| session.bindings.contains_key(binding))
-        {
-            return None;
-        }
-        let named = |binding, function| NamedFunction { binding, function };
-        let mut functions = vec![
-            named(mix, mix_function),
-            named(compress, compress_function),
-            named(mac, mac_function),
-            named(keystream, keystream_function),
-        ];
-        let mut bound_helpers = Vec::new();
-        let inlined: BTreeSet<Binding<'ast>> = (captures.helpers.iter())
-            .chain(&mac_captures.helpers)
-            .chain(&stream_captures.helpers)
-            .copied()
-            .collect();
-        for binding in inlined {
-            if let Some(value) = session.bindings.get(&binding) {
-                let function = pattern::script_function(value);
-                let function = function.expect("bound binary helpers are script functions");
-                bound_helpers.push(named(binding, function));
-            } else {
-                let function = session.function(binding);
-                let function = function.expect("unbound binary helpers are declared functions");
-                functions.push(named(binding, function));
-            }
-        }
-        Some(Self {
-            mixer,
-            functions,
-            bound_helpers,
-            table,
-            array,
-            repeat,
-            code,
-            block: captures.constant("$c_block")?,
-            read: captures
-                .formula("$e_read")?
-                .bind(&["bytes", "offset", "position", "record", "mixed"])?,
-            stream: stream_captures.constant("$c_stream")?,
+            .map(|argument| {
+                let argument = argument.as_expression()?.without_parentheses();
+                if script.refers_to(argument, measure.symbol_id()) {
+                    return Some(None);
+                }
+                let Expression::ComputedMemberExpression(element) = argument else {
+                    return None;
+                };
+                script
+                    .refers_to(&element.object, record.symbol_id())
+                    .then(|| ast::index_literal(&element.expression))?
+                    .map(Some)
+            })
+            .collect::<Option<_>>()?;
+        let mut elements: Vec<usize> = arguments.iter().copied().flatten().collect();
+        elements.sort_unstable();
+        let arguments = arguments.try_into().ok()?;
+        (elements == [0, 1, 2, 3, 4, 5, 6]).then_some(Self {
+            address: intrinsic::address(session.function(script.binding(callee))?),
+            arguments,
         })
     }
 
-    /// Decrypts `record` as the script would, or returns `None` to interpret it.
-    pub(super) fn decrypt(&self, run: &Run<'ast, '_>, record: &Value<'ast>) -> Option<Value<'ast>> {
-        if run.setup.is_some() || !self.resolves(run) {
-            return None;
-        }
-        let Value::Array(record) = record else {
-            return None;
-        };
-        let record = record.borrow();
+    /// The record whose elements a call passes, and the argument telling whether to measure.
+    pub(super) fn record<T: Clone>(&self, arguments: &[T]) -> Option<(Vec<T>, T)> {
+        let arguments: &[T; 8] = arguments.try_into().ok()?;
+        let place = |element| self.arguments.iter().position(|&place| place == element);
+        let record = (0..7)
+            .map(|element| Some(arguments[place(Some(element))?].clone()))
+            .collect::<Option<_>>()?;
+        Some((record, arguments[place(None)?].clone()))
+    }
+}
+
+/// A string record: where its bytes are, and what they are encrypted with.
+struct Record {
+    offset: f64,
+    /// The length of the ciphertext and its padding.
+    length: usize,
+    /// Bytes mixed into every program byte.
+    masks: [i32; 2],
+    key: [u32; 8],
+    flags: i32,
+}
+
+impl Record {
+    fn read(record: &[Value<'_>]) -> Option<Self> {
         let [
             Value::Program,
             Value::Number(offset),
@@ -270,117 +132,366 @@ impl<'ast> StringDecoder<'ast> {
             Value::Number(low),
             Value::Number(high),
             Value::Array(key),
-            ..,
-        ] = &record[..]
+            rest @ ..,
+        ] = record
         else {
             return None;
         };
-        let (offset, length) = (*offset, *length);
-        let (low, high) = (js::int32(*low), js::int32(*high));
-        let key: [u32; 8] = intrinsic::words(key.borrow().get(..8)?)?;
-        let program = run.program;
-        let seed = self.mixer.call(offset);
-        // Byte values only: other results would index the character table outside it.
-        let read = |position: f64| -> Option<i32> {
-            let mixed = js::int32(seed + 2_654_435_769.0 * position);
-            let value = self.read.evaluate(&[
-                Input::Bytes(program),
-                Input::Number(offset),
-                Input::Number(position),
-                Input::Array(&record),
-                Input::Number(f64::from(mixed)),
-            ])?;
-            (value.fract() == 0.0 && (0.0..=255.0).contains(&value)).then_some(value as i32)
+        let flags = match rest {
+            [] | [Value::Undefined, ..] => 0,
+            [Value::Number(flags), ..] => js::int32(*flags),
+            _ => return None,
         };
-        // The record key, derived from the record's position, length and first bytes.
-        let mut header = [0i32; 4];
-        for count in 0..16 {
-            header[count >> 2] |= read(count as f64)? << (8 * (count & 3));
+        Some(Self {
+            offset: *offset,
+            length: convert::length(*length)?,
+            masks: [js::int32(*low), js::int32(*high)],
+            key: intrinsic::words(key.borrow().get(..8)?)?,
+            flags,
+        })
+    }
+
+    /// The masks of the record's byte at `position`: the bytes to XOR before and after
+    /// subtracting, and the one to subtract.
+    fn mask(&self, seed: f64, position: usize, order: Order) -> [i32; 3] {
+        let mixed = js::int32(seed + 2_654_435_769.0 * position as f64);
+        let [low, high] = self.masks;
+        let (own, place) = ((low ^ high) & 255, (mixed >> 16) & 255);
+        match order {
+            Order::PlaceFirst => [own ^ place, 0, mixed & 255],
+            Order::PlaceLast => [own, place, mixed & 255],
         }
-        let mut block = [self.block, offset, length, 0.0, 0.0, 0.0, 0.0, 0.0];
+    }
+}
+
+/// When the decoder XORs a byte with the mask of its place, which it also subtracts one from.
+#[derive(Clone, Copy)]
+enum Order {
+    /// Before subtracting.
+    PlaceFirst,
+    /// After subtracting.
+    PlaceLast,
+}
+
+impl StringDecoder {
+    /// Recognizes the session's record decoder.
+    pub(crate) fn recognize(session: &Session<'_>) -> Option<Self> {
+        let functions = used_functions(session, session.record_decoder?);
+        let mixers = functions.iter().filter_map(|function| {
+            match session.intrinsics.get(&intrinsic::address(function)) {
+                Some(Intrinsic::Mix32(mixer)) => Some(*mixer),
+                _ => None,
+            }
+        });
+        let mixer = candidates::exactly_one(mixers, "string decoder mixer").ok()?;
+        let mut blocks = Blocks::default();
+        for function in &functions {
+            blocks.visit_function(function, ScopeFlags::Function);
+        }
+        let shift = candidates::exactly_one(blocks.shift, "program byte shift").ok()?;
+        let block = candidates::exactly_one(blocks.key, "record key block").ok()?;
+        let stream = candidates::exactly_one(blocks.stream, "keystream block").ok()?;
+        let unpacker = Unpacker::of(session, session.record_decoder?);
+        let decoder = [Order::PlaceFirst, Order::PlaceLast]
+            .into_iter()
+            .map(|order| Self {
+                mixer,
+                shift,
+                block: f64::from(block),
+                stream: f64::from(stream),
+                order,
+                unpacker,
+            })
+            .find(|decoder| decoder.agrees(session, false))?;
+        let measures = decoder.unpacker.is_some() && decoder.agrees(session, true);
+        Some(Self {
+            unpacker: decoder.unpacker.filter(|_| measures),
+            ..decoder
+        })
+    }
+
+    /// Whether the script's decoder decrypts strings encrypted for the native one, with and
+    /// without padding, across several keystream blocks and MAC chunks. If it `measures`, it
+    /// returns the lengths of their texts.
+    fn agrees(&self, session: &Session<'_>, measures: bool) -> bool {
+        let Some(function) = session.record_decoder else {
+            return false;
+        };
+        [("a", 0, 5), ("window", UNPADDED, 0), ("0123456789", 0, 0)]
+            .into_iter()
+            .chain([("pseudo-random", UNPADDED, 0)])
+            .enumerate()
+            .all(|(index, (text, flags, padding))| {
+                // The last sample spans several blocks and chunks.
+                let text = text.repeat(if index == 3 { 90 } else { 1 });
+                let mut record = Record {
+                    offset: 7.0 + index as f64,
+                    length: text.len() + padding,
+                    masks: [173, 91],
+                    key: [11, 22, 33, 44, 55, 66, 77, u32::MAX],
+                    flags,
+                };
+                if flags & UNPADDED != 0 {
+                    record.length = text.len();
+                }
+                let program = self.encrypt(&record, text.as_bytes());
+                let mut run = Run::new(session, &program, Vec::new(), Some(Copies::default()));
+                let key = record.key.map(|word| Value::Number(f64::from(word)));
+                let mut arguments = vec![Value::array(vec![
+                    Value::Program,
+                    Value::Number(record.offset),
+                    Value::Number(record.length as f64),
+                    Value::Number(f64::from(record.masks[0])),
+                    Value::Number(f64::from(record.masks[1])),
+                    Value::array(key.to_vec()),
+                    Value::Number(f64::from(record.flags)),
+                ])];
+                if measures {
+                    arguments.push(Value::Bool(true));
+                }
+                let callable = Callable::Script {
+                    name: None,
+                    function,
+                    scope: None,
+                };
+                let outcome = run.invoke(&callable, Value::Undefined, arguments);
+                let expected = format!("{text}{}", "\0".repeat(record.length - text.len()));
+                let agrees = match outcome {
+                    Ok(Value::String(decrypted)) => {
+                        !measures && decrypted.text().as_deref() == Some(&*expected)
+                    }
+                    Ok(Value::Number(length)) => measures && length == text.len() as f64,
+                    _ => false,
+                };
+                for scope in run.scopes() {
+                    scope.borrow_mut().variables.clear();
+                }
+                agrees
+            })
+    }
+
+    /// The key a record's strings and MAC use, derived from its place, length, and first bytes.
+    fn key(&self, record: &Record, header: [i32; 4]) -> Option<[u32; 8]> {
+        let [low, high] = record.masks;
+        let mut block = [self.block, record.offset, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        block[2] = f64::from(js::int32(record.length as f64) | record.flags);
         for (slot, word) in block[3..7].iter_mut().zip(header) {
             *slot = f64::from(word);
         }
         block[7] = f64::from(high << 8 | low);
         let mut words = [0u32; 16];
         words[..8].copy_from_slice(&intrinsic::words::<8>(&block.map(Value::Number))?);
-        let key = intrinsic::compress(&key, &words, Counter::of(0.0), 32, 27);
-        let count = read(16.0)? << 8 | read(17.0)?;
-        if f64::from(count) > length {
-            return None;
-        }
-        let count = usize::try_from(count).ok()?;
-        let mut ciphertext = Vec::with_capacity(count);
-        for index in 0..count {
-            ciphertext.push(u8::try_from(read((18 + index) as f64)?).ok()?);
-        }
-        // The MAC covers the key's first word and the ciphertext.
-        let mut text = Vec::with_capacity(4 + count);
-        text.extend((0..4).map(|index| ((key[0] >> (8 * index)) & 255) as u16));
-        text.extend(ciphertext.iter().map(|&byte| u16::from(byte)));
-        let bytes = 8 + 2 * text.len();
-        let mac = mac(&text, bytes, 0, (bytes - 1) / 1024 + 1, true, &key);
-        let mut difference = 0;
-        for value in 0..16 {
-            let expected = (mac[value >> 2] >> (8 * (value & 3))) & 255;
-            difference |= read(18.0 + length + value as f64)? ^ expected as i32;
-        }
-        if difference != 0 {
-            return None;
-        }
-        let mut plain = Vec::with_capacity(count);
-        let mut stream = [0u32; 8];
-        for (index, byte) in ciphertext.iter().enumerate() {
-            if index & 31 == 0 {
-                let mut block = [0u32; 16];
-                block[0] = intrinsic::words::<1>(&[Value::Number(self.stream)])?[0];
-                block[1] = (index >> 5) as u32;
-                stream = intrinsic::compress(&key, &block, Counter::of(0.0), 8, 27);
-            }
-            let mask = (stream[(index >> 2) & 7] >> ((index & 3) * 8)) & 255;
-            plain.push(u16::from(*byte) ^ mask as u16);
-        }
-        // `"\0".repeat(length - count)`, within the interpreter's length limit.
-        let padding = convert::length(length - count as f64)?;
-        plain.resize(count + padding, 0);
-        Some(Value::String(JsString::from(plain)))
+        Some(intrinsic::compress(
+            &record.key,
+            &words,
+            Counter::of(0.0),
+            32,
+            27,
+        ))
     }
 
-    /// Whether every binding the decoder reads resolves, in `run`, to what was recognized.
-    fn resolves(&self, run: &Run<'ast, '_>) -> bool {
-        let unshadowed = |binding: &Binding<'ast>| !run.unavailable.contains_key(binding);
-        let value = |binding: &Binding<'ast>| {
-            if !unshadowed(binding) {
-                return None;
-            }
-            run.globals
-                .get(binding)
-                .or_else(|| run.session.bindings.get(binding))
+    /// Applies the keystream of `key` to `bytes`.
+    fn apply_keystream(&self, key: &[u32; 8], bytes: &[u8]) -> Vec<u8> {
+        let mut stream = [0u32; 8];
+        bytes
+            .iter()
+            .enumerate()
+            .map(|(index, byte)| {
+                if index & 31 == 0 {
+                    let mut block = [0u32; 16];
+                    block[0] = js::int32(self.stream) as u32;
+                    block[1] = (index >> 5) as u32;
+                    stream = intrinsic::compress(key, &block, Counter::of(0.0), 8, 27);
+                }
+                byte ^ (stream[(index >> 2) & 7] >> ((index & 3) * 8)) as u8
+            })
+            .collect()
+    }
+
+    /// The MAC of a record's ciphertext, which also covers the key's first word.
+    fn mac(&self, key: &[u32; 8], ciphertext: &[u8]) -> [u8; 16] {
+        let mut text = Vec::with_capacity(4 + ciphertext.len());
+        text.extend(key[0].to_le_bytes().map(u16::from));
+        text.extend(ciphertext.iter().map(|&byte| u16::from(byte)));
+        let bytes = 8 + 2 * text.len();
+        let mac = mac(&text, bytes, 0, (bytes - 1) / 1024 + 1, true, key);
+        std::array::from_fn(|index| (mac[index >> 2] >> (8 * (index & 3))) as u8)
+    }
+
+    /// Program bytes holding `text` as `record` describes it, to test the script's decoder.
+    fn encrypt(&self, record: &Record, text: &[u8]) -> Vec<u8> {
+        let header: [u8; 16] = std::array::from_fn(|index| (index * 37 + 5) as u8);
+        let words = std::array::from_fn(|word| {
+            i32::from_le_bytes(std::array::from_fn(|byte| header[4 * word + byte]))
+        });
+        let key = self.key(record, words).expect("sample records have a key");
+        let ciphertext = self.apply_keystream(&key, text);
+        let count = u16::try_from(text.len()).expect("sample strings are short");
+        let mut plain = header.to_vec();
+        plain.extend(count.to_be_bytes());
+        plain.extend(&ciphertext);
+        plain.resize(PREFIX + record.length, 0);
+        plain.extend(self.mac(&key, &ciphertext));
+        let seed = self.mixer.call(record.offset);
+        let mut program = vec![0; record.offset as usize];
+        program.extend(plain.iter().enumerate().map(|(position, &value)| {
+            let [before, after, added] = record.mask(seed, position, self.order);
+            let subtracted = (i32::from(value) ^ after) + added;
+            (((subtracted & 255) ^ before) as u8).wrapping_add(self.shift)
+        }));
+        program
+    }
+
+    /// Decrypts `record` as the script would, or returns `None` to interpret it.
+    pub(super) fn decrypt<'ast>(
+        &self,
+        run: &Run<'ast, '_>,
+        record: &Value<'ast>,
+    ) -> Option<Value<'ast>> {
+        let (record, key, ciphertext) = self.open(run, record)?;
+        let mut text: Vec<u16> = self
+            .apply_keystream(&key, &ciphertext)
+            .into_iter()
+            .map(u16::from)
+            .collect();
+        if record.flags & UNPADDED == 0 {
+            text.resize(record.length, 0);
+        }
+        Some(Value::String(JsString::from(text)))
+    }
+
+    /// The length of the text of `record`, without padding.
+    pub(super) fn measure<'ast>(&self, run: &Run<'ast, '_>, record: &Value<'ast>) -> Option<f64> {
+        let (_, _, ciphertext) = self.open(run, record)?;
+        Some(ciphertext.len() as f64)
+    }
+
+    /// Reads and checks `record`, returning its key and ciphertext.
+    fn open<'ast>(
+        &self,
+        run: &Run<'ast, '_>,
+        record: &Value<'ast>,
+    ) -> Option<(Record, [u32; 8], Vec<u8>)> {
+        if run.setup.is_some() {
+            return None;
+        }
+        let Value::Array(record) = record else {
+            return None;
         };
-        let functions = self
-            .functions
+        let record = Record::read(&record.borrow())?;
+        let start = convert::index(record.offset)?;
+        let stored = run
+            .program
+            .get(start..start.checked_add(PREFIX + record.length + 16)?)?;
+        let seed = self.mixer.call(record.offset);
+        let plain: Vec<u8> = stored
             .iter()
-            .all(|NamedFunction { binding, function }| {
-                unshadowed(binding)
-                    && run.globals.get(binding).is_none_or(|global| {
-                        pattern::script_function(global)
-                            .is_some_and(|found| ptr::eq(found, *function))
-                    })
-            });
-        let bound_helpers = self
-            .bound_helpers
+            .enumerate()
+            .map(|(position, &byte)| {
+                let [before, after, added] = record.mask(seed, position, self.order);
+                (((i32::from(byte.wrapping_sub(self.shift)) ^ before) - added) ^ after) as u8
+            })
+            .collect();
+        let header = std::array::from_fn(|word| {
+            i32::from_le_bytes(std::array::from_fn(|byte| plain[4 * word + byte]))
+        });
+        let key = self.key(&record, header)?;
+        let count = usize::from(u16::from_be_bytes([plain[16], plain[17]]));
+        if count > record.length {
+            return None;
+        }
+        let ciphertext = plain[PREFIX..PREFIX + count].to_vec();
+        if self.mac(&key, &ciphertext) != plain[PREFIX + record.length..] {
+            return None;
+        }
+        Some((record, key, ciphertext))
+    }
+}
+
+/// The functions beside the class that `function` uses, directly or not, including itself.
+fn used_functions<'ast>(
+    session: &Session<'ast>,
+    function: &'ast Function<'ast>,
+) -> Vec<&'ast Function<'ast>> {
+    struct References<'a> {
+        script: Script<'a>,
+        symbols: BTreeSet<SymbolId>,
+    }
+
+    impl<'a> Visit<'a> for References<'a> {
+        fn visit_identifier_reference(&mut self, reference: &IdentifierReference<'a>) {
+            self.symbols.extend(self.script.symbol(reference));
+        }
+    }
+
+    let mut used = vec![function];
+    let mut next = 0;
+    while let Some(function) = used.get(next).copied() {
+        next += 1;
+        let mut references = References {
+            script: session.script,
+            symbols: BTreeSet::new(),
+        };
+        references.visit_function(function, ScopeFlags::Function);
+        for symbol in references.symbols {
+            if let Some(&function) = session.functions.get(&symbol)
+                && !used.iter().any(|used| std::ptr::eq(*used, function))
+            {
+                used.push(function);
+            }
+        }
+    }
+    used
+}
+
+/// Constants of a decoder's functions, including the first words of the 16-word blocks they
+/// compress.
+#[derive(Default)]
+struct Blocks {
+    /// Bytes subtracted from elements: `<array>[<index>] - <shift>`.
+    shift: BTreeSet<u8>,
+    /// Of blocks with several computed words, which derive record keys.
+    key: BTreeSet<u32>,
+    /// Of blocks with one computed word, the counter of a keystream.
+    stream: BTreeSet<u32>,
+}
+
+impl<'a> Visit<'a> for Blocks {
+    fn visit_binary_expression(&mut self, binary: &BinaryExpression<'a>) {
+        if binary.operator == BinaryOperator::Subtraction
+            && matches!(
+                binary.left.without_parentheses(),
+                Expression::ComputedMemberExpression(_)
+            )
+            && let Some(shift) = ast::number(&binary.right).and_then(convert::byte)
+        {
+            self.shift.insert(shift);
+        }
+        walk::walk_binary_expression(self, binary);
+    }
+
+    fn visit_array_expression(&mut self, array: &ArrayExpression<'a>) {
+        walk::walk_array_expression(self, array);
+        let words: Vec<Option<f64>> = array
+            .elements
             .iter()
-            .all(|NamedFunction { binding, function }| {
-                value(binding)
-                    .and_then(pattern::script_function)
-                    .is_some_and(|found| ptr::eq(found, *function))
-            });
-        functions
-            && bound_helpers
-            && value(&self.table).is_some_and(is_character_table)
-            && value(&self.array).is_some_and(|array| is_builtin(array, Builtin::Array))
-            && value(&self.repeat).is_some_and(|repeat| is_bound_call(repeat, Builtin::Repeat))
-            && value(&self.code).is_some_and(|code| is_bound_call(code, Builtin::CharCodeAt))
+            .map(|word| {
+                word.as_expression()
+                    .and_then(|word: &Expression<'_>| ast::number(word))
+            })
+            .collect();
+        if words.len() != 16 {
+            return;
+        }
+        let Some(first) = words[0].filter(|&word| word != 0.0) else {
+            return;
+        };
+        let first = js::int32(first) as u32;
+        match words.iter().filter(|word| word.is_none()).count() {
+            0 => {}
+            1 => drop(self.stream.insert(first)),
+            _ => drop(self.key.insert(first)),
+        }
     }
 }
 
@@ -435,32 +546,6 @@ fn mac(
         position += 64;
     }
     state
-}
-
-/// `String.fromCharCode(i)` at each index `i` below 256.
-fn is_character_table(table: &Value<'_>) -> bool {
-    let Value::Array(elements) = table else {
-        return false;
-    };
-    let elements = elements.borrow();
-    elements.len() == 256
-        && elements.iter().enumerate().all(|(index, element)| {
-            matches!(element, Value::String(text) if text.units() == [index as u16])
-        })
-}
-
-fn is_builtin(value: &Value<'_>, builtin: Builtin) -> bool {
-    matches!(value, Value::Function(callable)
-        if matches!(&**callable, Callable::Builtin(found) if *found == builtin))
-}
-
-/// `Function.prototype.call.bind(method)`, as `bind.bind(call)(method)` creates it.
-fn is_bound_call(value: &Value<'_>, method: Builtin) -> bool {
-    let Value::Function(callable) = value else {
-        return false;
-    };
-    matches!(&**callable, Callable::Bound { target, this, arguments }
-        if arguments.is_empty() && is_builtin(target, Builtin::Call) && is_builtin(this, method))
 }
 
 #[cfg(test)]

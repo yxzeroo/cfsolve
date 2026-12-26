@@ -67,7 +67,7 @@ impl<'a> Propagate<'_, 'a> {
     /// static templates, and references known to hold a stable value can be substituted; regular
     /// expressions keep identity and state.
     fn record(&mut self, id: Id, value: &Expression<'a>) {
-        let bindings = &self.analysis.bindings;
+        let bindings = &self.analysis.bindings();
         if !bindings.is_written_once(&id) || bindings.is_mapped_parameter(&id) {
             return;
         }
@@ -132,7 +132,7 @@ impl<'a> VisitMut<'a> for Propagate<'_, 'a> {
         for statement in statements.iter() {
             if let Statement::FunctionDeclaration(function) = statement
                 && let Some(id) = ast::function_id(function)
-                && self.analysis.bindings.is_written_once(&id)
+                && self.analysis.bindings().is_written_once(&id)
             {
                 self.functions.insert(id);
             }

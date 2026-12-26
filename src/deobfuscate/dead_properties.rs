@@ -84,7 +84,7 @@ impl<'a> Definitions<'_, 'a> {
         let member = assignment.left.as_member_expression();
         let target = self.analysis.target_id(&assignment.left);
         let target = target.or_else(|| self.analysis.expression_id(member?.object()));
-        let Some(root) = target.map(|id| self.analysis.bindings.root(&id)) else {
+        let Some(root) = target.map(|id| self.analysis.bindings().root(&id)) else {
             return;
         };
         if !discarded || (member.is_some() && !removable(&assignment.right)) {
@@ -146,10 +146,10 @@ impl<'a> Remove<'_, 'a> {
     /// Requires one literal assignment, removable definitions, and no opaque observations through
     /// any alias. Definitions in value-producing or conditional positions keep the object alive.
     fn eligible(&self, id: Id) -> bool {
-        let id = self.analysis.bindings.root(&id);
+        let id = self.analysis.bindings().root(&id);
         self.roots.contains(&id)
             && !self.poisoned.contains(&id)
-            && self.analysis.bindings.is_written_once(&id)
+            && self.analysis.bindings().is_written_once(&id)
             && self
                 .properties
                 .get(id, self.analysis)
@@ -172,7 +172,7 @@ impl<'a> Remove<'_, 'a> {
         if assignment.operator != AssignmentOperator::Assign {
             return false;
         }
-        let bindings = &self.analysis.bindings;
+        let bindings = &self.analysis.bindings();
         if let Some(id) = self.analysis.target_id(&assignment.left) {
             return self.eligible(id)
                 && match &assignment.right {
@@ -186,7 +186,7 @@ impl<'a> Remove<'_, 'a> {
                     }
                     Expression::Identifier(reference) => {
                         let source = self.analysis.id(reference);
-                        source.is_some_and(|source| bindings.copy_source(&id) == Some(&source))
+                        source.is_some_and(|source| bindings.copy_source(&id) == Some(source))
                             && bindings.references(&id) == 0
                     }
                     _ => false,

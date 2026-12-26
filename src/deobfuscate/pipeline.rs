@@ -20,7 +20,8 @@ use super::{
     HashMap, argument_arrays, arrow_blocks, bitwise, blocks, call_helpers, control_flow,
     copy_propagation, dead_branches, dead_properties, dispatch, encoded_strings, function_lengths,
     helper_objects, hygiene, int32_helpers, literals, loops, memoized_strings, merged_functions,
-    register_arrays, simplify, state_machines, statements, static_members, unused_bindings,
+    object_store, register_arrays, simplify, state_machines, statements, static_members,
+    unused_bindings,
 };
 use crate::js::ast::ParsedScript;
 use crate::profiling;
@@ -58,17 +59,33 @@ pub(super) type Rewrite = for<'a> fn(&mut Program<'a>, &mut Analysis<'a>) -> boo
 struct Step {
     name: &'static str,
     rewrite: Rewrite,
+    /// Whether the rewrite reads [`Analysis::bindings`], which are collected anew for it if the
+    /// program has changed.
+    reads_bindings: bool,
 }
 
 const fn step(name: &'static str, rewrite: Rewrite) -> Step {
-    Step { name, rewrite }
+    Step {
+        name,
+        rewrite,
+        reads_bindings: true,
+    }
+}
+
+/// A step that never reads [`Analysis::bindings`].
+const fn local(name: &'static str, rewrite: Rewrite) -> Step {
+    Step {
+        name,
+        rewrite,
+        reads_bindings: false,
+    }
 }
 
 const DECODE: &[Step] = &[
-    step("simplify", simplify::run),
-    step("function lengths", function_lengths::run),
-    step("bitwise operands", bitwise::run),
-    step("dead branches", dead_branches::run),
+    local("simplify", simplify::run),
+    local("function lengths", function_lengths::run),
+    local("bitwise operands", bitwise::run),
+    local("dead branches", dead_branches::run),
     step("encoded strings", encoded_strings::run),
     step("memoized strings", memoized_strings::run),
     step("argument arrays", argument_arrays::run),
@@ -81,23 +98,24 @@ const LATER: &[Step] = &[
     step("call dispatchers", dispatch::run_all),
     step("merged functions", merged_functions::run),
     step("unused bindings", unused_bindings::run),
-    step("static members", static_members::run),
+    local("static members", static_members::run),
+    step("object store", object_store::run),
     step("helper objects", helper_objects::run),
-    step("static members", static_members::run),
-    step("simplify", simplify::run),
+    local("static members", static_members::run),
+    local("simplify", simplify::run),
     step("control flow", control_flow::run),
     step("state machines", state_machines::run),
     step("arrow blocks", arrow_blocks::run),
     step("helper objects", helper_objects::run),
     step("unused bindings", unused_bindings::run),
-    step("static members", static_members::run),
+    local("static members", static_members::run),
     step("dead properties", dead_properties::run),
-    step("simplify", simplify::run),
+    local("simplify", simplify::run),
     step("control flow", control_flow::run),
-    step("literals", literals::run),
-    step("statements", statements::run),
-    step("blocks", blocks::run),
-    step("loops", loops::run),
+    local("literals", literals::run),
+    local("statements", statements::run),
+    local("blocks", blocks::run),
+    local("loops", loops::run),
     step("copy propagation", copy_propagation::run),
     step("int32 helpers", int32_helpers::run),
 ];
@@ -170,6 +188,9 @@ fn apply<'a>(
     if unchanged.get(step.name) == Some(version) {
         return false;
     }
+    if step.reads_bindings {
+        analysis.refresh(program);
+    }
     let before = cfg!(test).then(|| program.clone_in_with_semantic_ids(analysis.allocator()));
     let started = profiling::start();
     let changed = (step.rewrite)(program, analysis);
@@ -184,7 +205,7 @@ fn apply<'a>(
     }
     if changed {
         *version += 1;
-        analysis.refresh(program);
+        analysis.changed();
     } else {
         unchanged.insert(step.name, *version);
     }
@@ -201,8 +222,8 @@ fn settle<'a>(
 ) -> Option<Unconverged> {
     let mut unchanged = HashMap::default();
     let mut version = 0;
+    let mut before = print(program);
     for _ in 0..MAX_ROUNDS {
-        let before = print(program);
         let mut changed = false;
         for step in steps.clone() {
             changed |= apply(program, analysis, step, &mut version, &mut unchanged);
@@ -218,9 +239,14 @@ fn settle<'a>(
                 }
             }
         }
-        if !changed || print(program) == before {
+        if !changed {
             return None;
         }
+        let after = print(program);
+        if after == before {
+            return None;
+        }
+        before = after;
     }
     Some(Unconverged { rounds: MAX_ROUNDS })
 }
@@ -237,10 +263,7 @@ fn rewrite<'a>(program: &mut Program<'a>, analysis: &mut Analysis<'a>) -> Deobfu
 
 /// Deobfuscates a classic challenge script.
 pub fn deobfuscate(source: String) -> Result<Deobfuscated> {
-    let allocator = Allocator::default();
-    let (mut program, mut analysis) = parse(&allocator, &source)?;
-    let deobfuscated = rewrite(&mut program, &mut analysis);
-    profiling::report("deobfuscation");
+    let (deobfuscated, ()) = deobfuscate_reading(source, |_| ())?;
     Ok(deobfuscated)
 }
 
@@ -254,25 +277,15 @@ pub(crate) fn decode(source: String) -> Result<ParsedScript> {
     })
 }
 
-/// Runs full deobfuscation and returns a decoding-only copy of the tree, as [`decode`] does,
-/// without parsing twice. The copy gets its own semantic analysis. `read` sees the fully
-/// rewritten tree after hygiene.
-pub(crate) fn deobfuscate_capturing<T>(
+/// Runs full deobfuscation, and has `read` see the fully rewritten tree after hygiene.
+pub(crate) fn deobfuscate_reading<T>(
     source: String,
-    read: impl FnOnce(&Program<'_>) -> Result<T>,
-) -> Result<(Deobfuscated, T, ParsedScript)> {
-    let mut full = None;
-    let decoded = ParsedScript::build("decoded challenge.js", source, |owned, source| {
-        let allocator = Allocator::default();
-        let (mut program, mut analysis) = parse(&allocator, source)?;
-        let mut decoded = program.clone_in_with_semantic_ids(owned);
-        let mut decoding = analyze(owned, &decoded, false)?;
-        settle(&mut decoded, &mut decoding, DECODE.iter(), false);
-        let deobfuscated = rewrite(&mut program, &mut analysis);
-        full = Some((deobfuscated, read(&program)?));
-        Ok(decoded)
-    })?;
-    let (deobfuscated, result) = full.expect("the build closure ran");
+    read: impl FnOnce(&Program<'_>) -> T,
+) -> Result<(Deobfuscated, T)> {
+    let allocator = Allocator::default();
+    let (mut program, mut analysis) = parse(&allocator, &source)?;
+    let deobfuscated = rewrite(&mut program, &mut analysis);
+    let result = read(&program);
     profiling::report("deobfuscation");
-    Ok((deobfuscated, result, decoded))
+    Ok((deobfuscated, result))
 }

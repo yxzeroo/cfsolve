@@ -12,17 +12,20 @@
 //! anonymous, uses the opening argument parenthesis, and includes native `Reflect.construct`
 //! frames. The script is sloppy code, so JavaScriptCore does not eliminate tail calls.
 
+mod callback;
+
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, bail};
 use oxc::ast::AstKind;
 use oxc::ast::ast::{
-    Argument, ArrayExpression, ArrayExpressionElement, AssignmentExpression, AssignmentTarget,
-    BindingPattern, CallExpression, Class, Expression, FormalParameter, Function, MemberExpression,
+    Argument, ArrayExpression, ArrayExpressionElement, ArrowFunctionExpression,
+    AssignmentExpression, AssignmentTarget, BindingPattern, CallExpression, Class,
+    ComputedMemberExpression, Expression, FormalParameter, Function, MemberExpression,
     MethodDefinition, NewExpression, ObjectExpression, ObjectProperty, ObjectPropertyKind,
-    PropertyKind, Statement, SwitchCase, SwitchStatement, ThrowStatement, TryStatement,
-    VariableDeclarator,
+    PropertyKind, Statement, SwitchStatement, ThrowStatement, VariableDeclarator,
 };
 use oxc::ast_visit::{Visit, walk};
 use oxc::semantic::SymbolId;
@@ -34,47 +37,64 @@ use serde::{Deserialize, Serialize};
 use super::syntax::{
     assigned_member, is_optional_call, member, plain_parameter, walk_method, walk_property,
 };
+use crate::deep_stack;
 use crate::deobfuscate::{self, Deobfuscated};
 use crate::engine::{self, Engine, Lines, StackFrame, V8_STACK_LIMIT};
+use crate::js;
 use crate::js::ast::{self, Binding, ParsedScript};
-use crate::{candidates, js};
+use crate::vm::Entered;
 
-/// Maps VM dispatch cases to opcodes at their original source positions. Deobfuscation resolves
-/// case labels while preserving spans. Recovery uses the resolved labels to find each opcode's
-/// case in the original script.
+/// Where each call of a deobfuscated script is in the original, whose positions stacks report.
+/// Deobfuscation preserves spans.
 #[derive(Clone, Default)]
-pub struct CaseOpcodes {
-    opcodes: HashMap<Span, u8>,
-    /// The decoded program captured during deobfuscation, with the source it was decoded from,
-    /// shared so the cases stay cheap to clone.
-    decoded: Option<Arc<ParsedScript>>,
+pub struct OriginalCalls {
+    /// The decoded program, with the source it was decoded from, shared so that clones stay cheap.
+    decoded: Option<Arc<Decoding>>,
+    /// The deobfuscated script, and the original position of each of its calls, in the order a
+    /// visitor reaches them.
+    restored: Option<Arc<str>>,
+    calls: Vec<Span>,
 }
 
-/// Deobfuscates `source` and maps its dispatch cases' original positions to their opcodes.
-pub fn deobfuscate_with_cases(source: String) -> Result<(Deobfuscated, CaseOpcodes)> {
-    // Spans are stable across parses of the same script.
-    struct Cases(HashMap<Span, u8>);
-    impl<'a> Visit<'a> for Cases {
-        fn visit_switch_case(&mut self, case: &SwitchCase<'a>) {
-            if let Some(test) = &case.test
-                && let Some(opcode) = ast::index_literal(test)
-                && let Ok(opcode) = u8::try_from(opcode)
-            {
-                self.0.insert(case.span, opcode);
-            }
-            walk::walk_switch_case(self, case);
-        }
+/// A script being decoded on its own thread. Only stacks need it, which are rebuilt later.
+struct Decoding {
+    thread: Mutex<Option<JoinHandle<Result<ParsedScript>>>>,
+    script: OnceLock<Option<ParsedScript>>,
+}
+
+impl Decoding {
+    fn start(source: String) -> Result<Self> {
+        let thread = deep_stack::spawn("decoding", move || deobfuscate::decode(source))?;
+        Ok(Self {
+            thread: Mutex::new(Some(thread)),
+            script: OnceLock::new(),
+        })
     }
-    let (deobfuscated, opcodes, decoded) = deobfuscate::deobfuscate_capturing(source, |program| {
-        let mut cases = Cases(HashMap::new());
-        cases.visit_program(program);
-        Ok(cases.0)
+
+    /// Waits for the decoded script. Returns nothing if decoding it failed.
+    fn script(&self) -> Option<&ParsedScript> {
+        let decoded = self.script.get_or_init(|| {
+            let mut thread = self.thread.lock().unwrap_or_else(PoisonError::into_inner);
+            thread.take()?.join().ok()?.ok()
+        });
+        decoded.as_ref()
+    }
+}
+
+/// Deobfuscates `source` and records the original positions of its calls.
+pub fn deobfuscate_with_calls(source: String) -> Result<(Deobfuscated, OriginalCalls)> {
+    let decoding = Decoding::start(source.clone())?;
+    let (deobfuscated, calls) = deobfuscate::deobfuscate_reading(source, |program| {
+        let mut calls = callback::CallSpans::default();
+        calls.visit_program(program);
+        calls.0
     })?;
-    let cases = CaseOpcodes {
-        opcodes,
-        decoded: Some(Arc::new(decoded)),
+    let original_calls = OriginalCalls {
+        decoded: Some(Arc::new(decoding)),
+        restored: Some(deobfuscated.text.as_str().into()),
+        calls,
     };
-    Ok((deobfuscated, cases))
+    Ok((deobfuscated, original_calls))
 }
 
 /// Engine-specific function name and call position, measured from the script start in
@@ -177,18 +197,31 @@ pub enum Resumption {
     WorkerMessage,
 }
 
-/// Recovers callback frames for a VM function with `arity` parameters and error-construction
-/// opcode `construct`.
-pub fn recover(source: &str, cases: &CaseOpcodes, construct: u8, arity: usize) -> Result<Geometry> {
-    geometry(source, cases, |machine| {
-        let mut chain = machine.construction(construct, false)?;
-        // A DOM event calls the arity-specific listener directly, when there is one, with the
-        // checkbox as receiver.
-        if !machine.listeners.is_empty() {
-            chain
-                .frames
-                .extend(machine.listener(arity, "HTMLInputElement.<anonymous>")?);
-        }
+/// Recovers the frames of the click handler's `new Error()`, which the opcode `construct` makes.
+/// `guarded` tells whether the handler registers an exception handler.
+pub fn recover(
+    source: &str,
+    original_calls: &OriginalCalls,
+    construct: u8,
+    guarded: bool,
+) -> Result<Geometry> {
+    placed(source, original_calls, |js| {
+        let script = Script::new(js);
+        let reached = callback::reach(
+            &script,
+            original_calls,
+            callback::Instruction::closure(construct, guarded),
+        )?;
+        let handler = &reached.handler;
+        let mut chain = script.construction(&handler.body, &handler.name)?;
+        chain.frames.extend(reached.frames);
+        let listener = reached
+            .listener
+            .context("the stack ends at a listener that was not found")?;
+        chain
+            .frames
+            .extend(listener.frames(Name::anonymous("HTMLInputElement.<anonymous>".to_owned())));
+        chain.frames.truncate(V8_STACK_LIMIT);
         Ok(chain)
     })
 }
@@ -198,38 +231,63 @@ pub fn recover(source: &str, cases: &CaseOpcodes, construct: u8, arity: usize) -
 /// retains only the innermost ten frames.
 pub fn recover_probe(
     source: &str,
-    cases: &CaseOpcodes,
+    original_calls: &OriginalCalls,
     calls: ProbeCalls,
     resumed: Resumption,
 ) -> Result<Geometry> {
-    geometry(source, cases, |machine| {
+    placed(source, original_calls, |js| {
+        let script = Script::new(js);
         // The probe registers an exception handler, so its instructions dispatch from the
         // guarded loop.
-        let mut chain = machine.construction(calls.construct, true)?;
-        let (arity, name) = match resumed {
-            Resumption::Timer => (0, ""),
-            Resumption::WorkerMessage => (1, "Worker.<anonymous>"),
-        };
-        chain.frames.extend(machine.listener(arity, name)?);
+        let reached = callback::reach(
+            &script,
+            original_calls,
+            callback::Instruction::closure(calls.construct, true),
+        )?;
+        let handler = &reached.handler;
+        let mut chain = script.construction(&handler.body, &handler.name)?;
+        chain.frames.extend(reached.frames);
+        if chain.frames.len() < V8_STACK_LIMIT {
+            let name = match resumed {
+                Resumption::Timer => "",
+                Resumption::WorkerMessage => "Worker.<anonymous>",
+            };
+            let listener = reached
+                .listener
+                .context("the stack ends at a listener that was not found")?;
+            chain
+                .frames
+                .extend(listener.frames(Name::anonymous(name.to_owned())));
+        }
         chain.frames.truncate(V8_STACK_LIMIT);
         Ok(chain)
     })
 }
 
-/// Recovers the stack outside a native method that a returned program calls while it starts,
-/// from the method call out to the page script's response handler that started the program
-/// (see [`program_calls`]): the program's listener, any forwarder, and the handler.
+/// Recovers the frames outside a page's method that a returned program calls while it starts, from
+/// the `apply` trap of the proxy through which the machine calls it. V8 keeps ten frames, of which
+/// the method's own come first.
 pub fn recover_program_call(
     source: &str,
-    cases: &CaseOpcodes,
+    original_calls: &OriginalCalls,
     call: MethodCall,
 ) -> Result<Geometry> {
-    geometry(source, cases, |machine| {
-        let mut frames = machine.method_call(call.opcode, call.passed)?;
-        let found = program_calls(&machine.script);
-        let (arity, caller) = candidates::exactly_one(found, "call of a returned program")?;
-        frames.extend(machine.listener(arity, "")?);
-        frames.extend(caller);
+    placed(source, original_calls, |js| {
+        let script = Script::new(js);
+        let reached = callback::reach(
+            &script,
+            original_calls,
+            callback::Instruction {
+                opcode: call.opcode,
+                entered: Entered::Start,
+                // The program renders under its own exception handler.
+                guarded: true,
+                passed: Some(call.passed),
+            },
+        )?;
+        let mut frames = reached.method;
+        frames.extend(reached.frames);
+        frames.truncate(V8_STACK_LIMIT);
         Ok(Chain {
             frames,
             reflected: false,
@@ -237,73 +295,16 @@ pub fn recover_program_call(
     })
 }
 
-/// Dispatch loop called by the run function, with details used to check stack recovery offline.
-#[derive(Debug, Serialize)]
-pub struct DispatchSummary {
-    pub function: String,
-    pub guarded: bool,
-    /// V8 frames from the dispatch loop to the run function, innermost first.
-    pub frames: Vec<String>,
-    /// Number of opcodes dispatched by the loop.
-    pub opcodes: usize,
-    /// Opcodes whose cases do not call a function defined in the script.
-    pub unresolved: Vec<u8>,
-}
-
-/// Summarizes dispatch loops called by the run function, including whether each case resolves to
-/// a function.
-pub fn dispatch_summary(source: &str, cases: &CaseOpcodes) -> Result<Vec<DispatchSummary>> {
-    let decoded = deobfuscate::decode(source.to_owned())?;
-    let machine = Machine::new(decoded.script(), cases)?;
-    let script = &machine.script;
-    let mut summaries = Vec::new();
-    for dispatch_loop in &machine.loops {
-        let name = script.appliers.name(dispatch_loop.name);
-        let function = script.function(dispatch_loop.name)?;
-        let scope = Scope::new(name, &function, &script.appliers);
-        let mut opcodes = 0;
-        let mut unresolved = Vec::new();
-        for case in cases_of(script.js(), &function) {
-            let Some(&opcode) = cases.opcodes.get(&case.span) else {
-                continue;
-            };
-            opcodes += 1;
-            let resolved = scope.target(case.call).is_ok_and(|target| {
-                target
-                    .callee
-                    .is_some_and(|callee| script.function(callee).is_ok())
-            });
-            if !resolved {
-                unresolved.push(opcode);
-            }
-        }
-        let frames = dispatch_loop.call.frames(machine.run.frame());
-        summaries.push(DispatchSummary {
-            function: name.to_owned(),
-            guarded: dispatch_loop.guarded,
-            frames: frames.into_iter().map(|call| call.name.v8).collect(),
-            opcodes,
-            unresolved,
-        });
-    }
-    Ok(summaries)
-}
-
-/// Parses `source` and places the frames `recover` finds in it as each engine reports them.
-fn geometry(
+fn placed(
     source: &str,
-    cases: &CaseOpcodes,
-    recover: impl FnOnce(&Machine<'_, '_>) -> Result<Chain>,
+    original_calls: &OriginalCalls,
+    recover: impl for<'a> FnOnce(ast::Script<'a>) -> Result<Chain>,
 ) -> Result<Geometry> {
-    // Reuse the decoded program `cases` captured if it comes from the same source.
-    let Chain { frames, reflected } = match &cases.decoded {
-        Some(decoded) if decoded.script().source == source => {
-            recover(&Machine::new(decoded.script(), cases)?)?
-        }
-        _ => recover(&Machine::new(
-            deobfuscate::decode(source.to_owned())?.script(),
-            cases,
-        )?)?,
+    // Reuse the program decoded for `original_calls` if it comes from the same source.
+    let decoded = original_calls.decoded.as_ref();
+    let Chain { frames, reflected } = match decoded.and_then(|decoding| decoding.script()) {
+        Some(decoded) if decoded.script().source == source => recover(decoded.script())?,
+        _ => recover(deobfuscate::decode(source.to_owned())?.script())?,
     };
     let frame = |function: String, at: u32| -> Result<Frame> {
         let prefix = source
@@ -392,443 +393,6 @@ enum Callee<'a> {
     Original(usize),
 }
 
-impl Callee<'_> {
-    /// The parameter or local `symbol`.
-    fn symbol(symbol: SymbolId) -> Self {
-        Self::Binding(Binding::Symbol(symbol))
-    }
-}
-
-/// The VM's run function, the closure runner that calls it, and listeners that wrap the closure
-/// runner for each closure parameter count.
-struct Machine<'a, 'cases> {
-    script: Script<'a>,
-    run: RunFunction<'a>,
-    /// The dispatch loops the run function calls.
-    loops: Vec<DispatchLoop<'a>>,
-    cases: &'cases CaseOpcodes,
-    /// Frames from the call to the run function out to the closure runner, innermost first.
-    runner: Vec<Call>,
-    listeners: Vec<Invocation<'a>>,
-}
-
-impl<'a, 'cases> Machine<'a, 'cases> {
-    fn new(js: ast::Script<'a>, cases: &'cases CaseOpcodes) -> Result<Self> {
-        let script = Script::new(js);
-        let run = RunFunction::installed(&script)?;
-        // The closure runner passes the machine and the closure's program counter, key, and
-        // arguments to the run function, copying arguments when required by the VM function.
-        let mut runners = Vec::new();
-        for (name, function) in &script.functions {
-            let caller = Callee::Binding(*name);
-            let caller_name = script.appliers.name(caller);
-            let scope = Scope::new(caller_name, function, &script.appliers);
-            for call in calls_of(js, function) {
-                let Ok(target) = scope.target(call) else {
-                    continue;
-                };
-                if target.callee == Some(run.name)
-                    && let Some(handed) = handed(Arguments::of(call), &target)
-                    && let [_, _, _, Operand::Expression(cells)] = handed[..]
-                    && matches!(
-                        cells.without_parentheses(),
-                        Expression::ConditionalExpression(_)
-                    )
-                {
-                    runners.push((caller, target.frames(Name::same(caller_name.to_owned()))));
-                }
-            }
-        }
-        let (runner, runner_frames) =
-            candidates::exactly_one(runners, "closure-to-VM runner call")?;
-        let mut listeners = Listeners {
-            runner,
-            appliers: &script.appliers,
-            found: Vec::new(),
-        };
-        listeners.visit_program(js.program);
-        let listeners: Vec<Invocation> = listeners.found.into_iter().collect::<Result<_>>()?;
-        let loops = dispatch_loops(&script, &run);
-        if loops.is_empty() {
-            bail!("the run function calls no dispatch loop");
-        }
-        Ok(Self {
-            runner: runner_frames,
-            listeners,
-            run,
-            loops,
-            script,
-            cases,
-        })
-    }
-
-    /// Finds the handler for `opcode` in the dispatch loop with or without exception handling.
-    fn handler(&self, opcode: u8, guarded: bool) -> Result<Handler<'a, '_>> {
-        let appliers = &self.script.appliers;
-        for dispatch_loop in &self.loops {
-            if dispatch_loop.guarded != guarded {
-                continue;
-            }
-            let function = self.script.function(dispatch_loop.name)?;
-            let Some(case) = cases_of(self.script.js(), &function)
-                .into_iter()
-                .find(|case| self.cases.opcodes.get(&case.span) == Some(&opcode))
-            else {
-                continue;
-            };
-            let scope = Scope::new(appliers.name(dispatch_loop.name), &function, appliers);
-            let dispatch = scope.target(case.call)?;
-            let handler = dispatch
-                .callee
-                .with_context(|| format!("opcode {opcode}'s dispatch calls no named handler"))?;
-            let name = appliers.name(handler);
-            let frame = Name {
-                v8: if dispatch.method {
-                    format!("{}.{name}", self.run.class)
-                } else {
-                    name.to_owned()
-                },
-                jsc: name.to_owned(),
-            };
-            return Ok(Handler {
-                dispatch,
-                name: handler,
-                frame,
-                dispatch_loop,
-            });
-        }
-        bail!("no dispatch of opcode {opcode} (guarded: {guarded})")
-    }
-
-    /// Appends frames from the call to `handler` through the dispatch loop, the run function, and
-    /// the closure runner.
-    fn entered(&self, handler: &Handler<'a, '_>, mut frames: Vec<Call>) -> Vec<Call> {
-        let dispatch_loop = handler.dispatch_loop;
-        let name = self.script.appliers.name(dispatch_loop.name);
-        frames.extend(handler.dispatch.frames(Name::same(name.to_owned())));
-        frames.extend(dispatch_loop.call.frames(self.run.frame()));
-        frames.extend(self.runner.iter().cloned());
-        frames
-    }
-
-    /// Returns frames from error construction through the opcode handler to the runner. Uses the
-    /// single construction site in the handler, preferring `Reflect.construct` over `new` without
-    /// arguments.
-    fn construction(&self, opcode: u8, guarded: bool) -> Result<Chain> {
-        let handler = self.handler(opcode, guarded)?;
-        let appliers = &self.script.appliers;
-        let function = self.script.function(handler.name)?;
-        let scope = Scope::new(appliers.name(handler.name), &function, appliers);
-        let mut found = Vec::new();
-        for call in calls_of(self.script.js(), &function) {
-            let target = scope.target(call)?;
-            // Find `Reflect.construct` in a binding or array slot, called directly or through a
-            // helper.
-            let script = &self.script;
-            let named = script
-                .constructs
-                .iter()
-                .find(|(callee, _)| target.callee == Some(*callee));
-            let slotted = script
-                .construct_slots
-                .iter()
-                .find(|(slot, _)| target.slot == Some(*slot));
-            let wrapper = named.map(|(_, wrapper)| wrapper);
-            if let Some(wrapper) = wrapper.or(slotted.map(|(_, wrapper)| wrapper)) {
-                // A forwarding closure adds its frame above the handler's call.
-                let mut frames: Vec<Call> = wrapper.iter().cloned().collect();
-                frames.extend(target.frames(handler.frame.clone()));
-                found.push(frames);
-            }
-        }
-        let reflected = !found.is_empty();
-        if !reflected {
-            #[derive(Default)]
-            struct News(Vec<Site>);
-            impl<'a> Visit<'a> for News {
-                fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
-                fn visit_class(&mut self, _: &Class<'a>) {}
-                fn visit_object_property(&mut self, property: &ObjectProperty<'a>) {
-                    walk_property(self, property);
-                }
-                // Ignore guard exceptions; they do not produce the handler's constructed value.
-                fn visit_throw_statement(&mut self, _: &ThrowStatement<'a>) {}
-                fn visit_new_expression(&mut self, construction: &NewExpression<'a>) {
-                    if construction.arguments.is_empty() {
-                        self.0.push(Site {
-                            v8: construction.span.start,
-                            jsc: construction.callee.span().end,
-                        });
-                    }
-                    walk::walk_new_expression(self, construction);
-                }
-            }
-            let mut news = News::default();
-            function.visit(&mut news);
-            for site in news.0 {
-                found.push(vec![Call {
-                    name: handler.frame.clone(),
-                    site,
-                }]);
-            }
-        }
-        if found.len() > 1 {
-            bail!("a constructor handler constructs in several places");
-        }
-        let Some(frames) = found.pop() else {
-            bail!(
-                "missing original function {} with the needed shape",
-                appliers.name(handler.name)
-            );
-        };
-        Ok(Chain {
-            frames: self.entered(&handler, frames),
-            reflected,
-        })
-    }
-
-    /// Recovers frames from a method call in `opcode`'s handler through the runner: the handler
-    /// passes the method, receiver, and `passed` arguments to a native apply forwarder. The
-    /// calling program runs under its own exception handler, so it dispatches from the guarded
-    /// loop.
-    fn method_call(&self, opcode: u8, passed: usize) -> Result<Vec<Call>> {
-        let handler = self.handler(opcode, true)?;
-        let appliers = &self.script.appliers;
-        let function = self.script.function(handler.name)?;
-        let scope = Scope::new(appliers.name(handler.name), &function, appliers);
-        let mut calls = Vec::new();
-        for call in calls_of(self.script.js(), &function) {
-            let target = scope.target(call)?;
-            if target.passed == Some(passed + 2)
-                && let Some(callee) = target.callee
-                && let Some(inner) = self.script.method_forwarder(callee)
-            {
-                calls.push((inner, target));
-            }
-        }
-        let (mut frames, target) =
-            candidates::exactly_one(calls, "method call in the call handler")?;
-        frames.extend(target.frames(handler.frame.clone()));
-        Ok(self.entered(&handler, frames))
-    }
-
-    /// The frames of the listener that wraps the runner for closures of `arity` parameters.
-    fn listener(&self, arity: usize, name: &str) -> Result<Vec<Call>> {
-        let listeners: Vec<&Invocation> = self
-            .listeners
-            .iter()
-            .filter(|target| target.passed == Some(arity))
-            .collect();
-        let sites: Vec<u32> = listeners.iter().map(|target| target.site.v8).collect();
-        let listener = candidates::exactly_one(listeners, "listener of the closure's arity")
-            .with_context(|| {
-                format!("no one listener for a closure of {arity} arguments, at {sites:?}")
-            })?;
-        Ok(listener.frames(Name::anonymous(name.to_owned())))
-    }
-}
-
-/// V8's name for the anonymous response handler that starts a compiled program. The handler is
-/// assigned to a computed `XMLHttpRequest` event property. Chrome stacks stop before reaching
-/// it, at V8's frame limit.
-const PROGRAM_CALLER: &str = "XMLHttpRequest.<anonymous>";
-
-/// Finds calls of a returned program in every function. The response handler runs a returned
-/// script as `new Function(code)(a, b)` and a returned program, which it compiles first, with
-/// the same arguments: directly as `program(a, b)`, or through a function forwarding its first
-/// parameter, as `forward(program, a, b)`, possibly through call helpers. Returns the number of
-/// arguments passed to each program and the frames from the forwarder, if any, to the handler.
-fn program_calls(script: &Script<'_>) -> Vec<(usize, Vec<Call>)> {
-    let mut calls = ProgramCalls {
-        script,
-        found: Vec::new(),
-    };
-    calls.visit_program(script.js().program);
-    calls.found
-}
-
-/// The visitor behind [`program_calls`].
-struct ProgramCalls<'a, 's> {
-    script: &'s Script<'a>,
-    found: Vec<(usize, Vec<Call>)>,
-}
-
-impl<'a> ProgramCalls<'a, '_> {
-    /// The argument count and frames of `call` if it starts a program, given the argument lists
-    /// `scripts` that returned scripts receive in the same function.
-    fn program_call(
-        &self,
-        scope: &Scope<'a, '_>,
-        call: &'a CallExpression<'a>,
-        scripts: &[Vec<Binding<'a>>],
-    ) -> Option<(usize, Vec<Call>)> {
-        let script = self.script;
-        let appliers = &script.appliers;
-        let target = scope.target(call).ok()?;
-        let callee = target.callee?;
-        let handed: Vec<Binding<'a>> = handed(Arguments::of(call), &target)?
-            .into_iter()
-            .map(|operand| match operand.callee(&appliers.constants)? {
-                Callee::Binding(binding) => Some(binding),
-                Callee::Original(_) => None,
-            })
-            .collect::<Option<_>>()?;
-        let receives = |arguments: &[Binding<'a>]| scripts.iter().any(|list| list == arguments);
-        let caller = Name::anonymous(PROGRAM_CALLER.to_owned());
-        // The program is a value the handler holds, not a function the script defines.
-        let Ok(function) = script.function(callee) else {
-            return receives(&handed).then(|| (handed.len(), target.frames(caller)));
-        };
-        let (&program, arguments) = handed.split_first()?;
-        if script.function(Callee::Binding(program)).is_ok() || !receives(arguments) {
-            return None;
-        }
-        let name = appliers.name(callee);
-        let mut frames = Scope::new(name, &function, appliers)
-            .forwarder(function, Name::same(name.to_owned()))?;
-        frames.extend(target.frames(caller));
-        Some((arguments.len(), frames))
-    }
-}
-
-impl<'a> Visit<'a> for ProgramCalls<'a, '_> {
-    fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
-        let appliers = &self.script.appliers;
-        let js = appliers.js();
-        let function = js.lend(function, AstKind::as_function);
-        let body = Body::of(function);
-        let calls = calls_of(js, &body);
-        let scripts = script_arguments(&calls, &appliers.constants);
-        if !scripts.is_empty() {
-            let scope = Scope::new("", &body, appliers);
-            for call in calls {
-                if let Some(found) = self.program_call(&scope, call, &scripts) {
-                    self.found.push(found);
-                }
-            }
-        }
-        walk::walk_function(self, function, flags);
-    }
-
-    fn visit_object_property(&mut self, property: &ObjectProperty<'a>) {
-        walk_property(self, property);
-    }
-
-    fn visit_method_definition(&mut self, method: &MethodDefinition<'a>) {
-        walk_method(self, method);
-    }
-}
-
-/// The argument lists of calls of constructed functions, `new Function(code)(a, b)`, among
-/// `calls`, when every argument is a name.
-fn script_arguments<'a>(
-    calls: &[&'a CallExpression<'a>],
-    constants: &Constants<'a>,
-) -> Vec<Vec<Binding<'a>>> {
-    calls
-        .iter()
-        .filter(|call| {
-            matches!(
-                call.callee.without_parentheses(),
-                Expression::NewExpression(_)
-            )
-        })
-        .filter_map(|call| {
-            call.arguments
-                .iter()
-                .map(|argument| constants.binding(argument.as_expression()?))
-                .collect::<Option<Vec<_>>>()
-        })
-        .filter(|arguments| !arguments.is_empty())
-        .collect()
-}
-
-/// The function a dispatch loop calls for an opcode.
-struct Handler<'a, 'machine> {
-    /// Call from the dispatch loop to this handler.
-    dispatch: Invocation<'a>,
-    name: Callee<'a>,
-    frame: Name,
-    dispatch_loop: &'machine DispatchLoop<'a>,
-}
-
-/// Function called by the run function with the machine to dispatch opcodes.
-struct DispatchLoop<'a> {
-    name: Callee<'a>,
-    /// Call from the run function, either direct or through a helper.
-    call: Invocation<'a>,
-    /// Whether the call occurs in a `try` block that handles exceptions.
-    guarded: bool,
-}
-
-/// Minimum case count for a dispatch switch. Dispatchers have a case per opcode, more than any
-/// helper switch.
-const DISPATCH_CASES: usize = 40;
-
-/// Finds functions with dispatch switches that the run function calls with the machine.
-fn dispatch_loops<'a>(script: &Script<'a>, run: &RunFunction<'a>) -> Vec<DispatchLoop<'a>> {
-    struct Calls<'a> {
-        js: ast::Script<'a>,
-        machine: SymbolId,
-        found: Vec<(&'a CallExpression<'a>, bool)>,
-        guarded: bool,
-    }
-    impl<'a> Visit<'a> for Calls<'a> {
-        fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
-        fn visit_class(&mut self, _: &Class<'a>) {}
-        fn visit_object_property(&mut self, property: &ObjectProperty<'a>) {
-            walk_property(self, property);
-        }
-        // Only a `try` with a `catch` handles exceptions.
-        fn visit_try_statement(&mut self, statement: &TryStatement<'a>) {
-            let outer = self.guarded;
-            self.guarded |= statement.handler.is_some();
-            self.visit_block_statement(&statement.block);
-            self.guarded = outer;
-            if let Some(handler) = &statement.handler {
-                self.visit_catch_clause(handler);
-            }
-            if let Some(finalizer) = &statement.finalizer {
-                self.visit_block_statement(finalizer);
-            }
-        }
-        fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-            if !is_optional_call(call)
-                && call.arguments.iter().any(|argument| {
-                    self.js
-                        .refers_to(ast::argument_expression(argument), self.machine)
-                })
-            {
-                let call = self.js.lend(call, AstKind::as_call_expression);
-                self.found.push((call, self.guarded));
-            }
-            walk::walk_call_expression(self, call);
-        }
-    }
-    let mut calls = Calls {
-        js: script.js(),
-        machine: run.machine,
-        found: Vec::new(),
-        guarded: false,
-    };
-    run.body.visit(&mut calls);
-    let scope = Scope::new(run.frame_name, &run.body, &script.appliers);
-    calls
-        .found
-        .into_iter()
-        .filter_map(|(call, guarded)| {
-            let call = scope.target(call).ok()?;
-            let name = call.callee?;
-            let function = script.function(name).ok()?;
-            (cases_of(script.js(), &function).len() > DISPATCH_CASES).then_some(DispatchLoop {
-                name,
-                call,
-                guarded,
-            })
-        })
-        .collect()
-}
-
 /// A function's parameters and statements. An original function extracted from a merged
 /// function has the merged function's parameters after the selector and its case's statements.
 #[derive(Clone, Copy)]
@@ -855,6 +419,18 @@ impl<'a> Body<'a> {
             rest: function.params.rest.is_some(),
             prologue,
             head,
+            tail: &[],
+        }
+    }
+
+    /// The body of an arrow function. One that is an expression has no statements.
+    fn of_arrow(function: &'a ArrowFunctionExpression<'a>) -> Self {
+        let body = function.body.as_function_body();
+        Self {
+            parameters: &function.params.items,
+            rest: function.params.rest.is_some(),
+            prologue: body.is_some_and(|body| !body.directives.is_empty()),
+            head: body.map_or(&[], |body| &body.statements),
             tail: &[],
         }
     }
@@ -898,17 +474,21 @@ impl<'a> Body<'a> {
 
 /// Matches `(function(c) { return function(a, b) { return c(a, b); }; })(object.construct)` and
 /// returns the frame of the anonymous closure, which both engines leave unnamed. The closure
-/// passes its parameters on in order.
-fn wrapped_construct<'a>(js: ast::Script<'a>, value: &'a Expression<'a>) -> Option<Call> {
+/// passes its parameters on in order. `constructs` tells which other expressions read
+/// `Reflect.construct`.
+fn wrapped_construct<'a>(
+    js: ast::Script<'a>,
+    value: &'a Expression<'a>,
+    constructs: impl Fn(&Expression<'a>) -> bool,
+) -> Option<Call> {
     let Expression::CallExpression(outer) = value else {
         return None;
     };
     let [argument] = outer.arguments.as_slice() else {
         return None;
     };
-    if ast::member_str(member(argument.as_expression()?.without_parentheses())?)
-        != Some("construct")
-    {
+    let argument = argument.as_expression()?.without_parentheses();
+    if member(argument).and_then(ast::member_str) != Some("construct") && !constructs(argument) {
         return None;
     }
     let Expression::FunctionExpression(factory) = outer.callee.without_parentheses() else {
@@ -953,7 +533,6 @@ fn wrapped_construct<'a>(js: ast::Script<'a>, value: &'a Expression<'a>) -> Opti
 /// The script's declared and assigned functions, and aliases for `Reflect.construct` and
 /// `Reflect.apply`.
 struct Script<'a> {
-    functions: Vec<(Binding<'a>, Body<'a>)>,
     /// Bindings holding `Reflect.construct`, each with the frame of the closure it is wrapped in,
     /// if any; see [`wrapped_construct`].
     constructs: Vec<(Callee<'a>, Option<Call>)>,
@@ -1134,8 +713,7 @@ fn forwarders<'a>(appliers: &Appliers<'a>) -> Forwarders<'a> {
     impl<'a> Visit<'a> for Collect<'a, '_> {
         fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
             let function = self.appliers.js().lend(function, AstKind::as_function);
-            let name = function.id.as_ref().map_or("", |name| name.name.as_str());
-            let scope = Scope::new(name, &Body::of(function), self.appliers);
+            let scope = Scope::new(&Body::of(function), self.appliers);
             self.found.on_objects.extend(scope.forwarders.on_objects);
             self.found.held.extend(scope.forwarders.held);
             for (holder, count) in scope.assigned {
@@ -1171,85 +749,6 @@ fn number<'a>(expression: &Expression<'a>, constants: &Constants<'a>) -> Option<
     })
 }
 
-/// The VM's run function, which calls the dispatch loops. The program runner installs it as
-/// `<global>.<name> = function(p) { return <run>(new <Class>(p), pc, key, []); }`, possibly
-/// calling it through a helper.
-struct RunFunction<'a> {
-    /// The VM class, which V8 names handlers called as methods of the machine after.
-    class: &'a str,
-    name: Callee<'a>,
-    /// The run function's name in the source, which both engines name its frame after.
-    frame_name: &'a str,
-    body: Body<'a>,
-    /// The parameter receiving the machine.
-    machine: SymbolId,
-}
-
-impl<'a> RunFunction<'a> {
-    /// Finds the run function from the one program runner.
-    fn installed(script: &Script<'a>) -> Result<Self> {
-        let js = script.js();
-        let mut found = Vec::new();
-        for function in js.functions() {
-            let body = Body::of(function);
-            let Some(Statement::ReturnStatement(returned)) = body.only_statement() else {
-                continue;
-            };
-            let Some(argument) = returned.argument.as_ref() else {
-                continue;
-            };
-            // Some builds assign the initial pc/key in a sequence before the call, as
-            // `return Nu = 0, helper(selector, run, new Class(p), Nu, Nu, []);`. The call is
-            // the sequence's last expression; the leading assignments only set pc/key.
-            let mut value = argument.without_parentheses();
-            if let Expression::SequenceExpression(sequence) = value {
-                let Some(last) = sequence.expressions.last() else {
-                    continue;
-                };
-                value = last.without_parentheses();
-            }
-            let Expression::CallExpression(call) = value else {
-                continue;
-            };
-            let Ok(target) = Scope::new("", &body, &script.appliers).target(call) else {
-                continue;
-            };
-            if let Some(name) = target.callee
-                && let Some(handed) = handed(Arguments::of(call), &target)
-                && let [
-                    Operand::Expression(machine),
-                    _,
-                    _,
-                    Operand::Expression(cells),
-                ] = handed[..]
-                && let Expression::NewExpression(machine) = machine.without_parentheses()
-                && let Expression::Identifier(class) = &machine.callee
-                && array(cells).is_some_and(|cells| cells.elements.is_empty())
-            {
-                found.push((name, class.name.as_str()));
-            }
-        }
-        let (name, class) = candidates::exactly_one(found, "program runner")?;
-        let body = script.function(name)?;
-        let machine = body
-            .parameters()
-            .and_then(|parameters| parameters.first().copied())
-            .context("the run function takes no machine")?;
-        Ok(Self {
-            class,
-            name,
-            frame_name: script.appliers.name(name),
-            body,
-            machine,
-        })
-    }
-
-    /// The run function's frame.
-    fn frame(&self) -> Name {
-        Name::same(self.frame_name.to_owned())
-    }
-}
-
 impl<'a> Script<'a> {
     fn new(js: ast::Script<'a>) -> Self {
         // Semantic analysis gives equal names in different lexical scopes distinct bindings,
@@ -1261,7 +760,6 @@ impl<'a> Script<'a> {
             .collect();
         let appliers = Appliers::new(js, &functions);
         let mut script = Self {
-            functions,
             constructs: Vec::new(),
             construct_slots: Vec::new(),
             applies: Vec::new(),
@@ -1289,7 +787,22 @@ impl<'a> Script<'a> {
             value = &inner.right;
         }
         let value = value.without_parentheses();
-        let wrapper = wrapped_construct(js, value);
+        let wrapper = wrapped_construct(js, value, |held| match held {
+            Expression::Identifier(name) => {
+                let held = Callee::Binding(js.binding(name));
+                self.constructs
+                    .iter()
+                    .any(|(callee, wrapper)| *callee == held && wrapper.is_none())
+            }
+            Expression::ComputedMemberExpression(member) => {
+                self.array_slot(member).is_some_and(|held| {
+                    self.construct_slots
+                        .iter()
+                        .any(|(slot, wrapper)| *slot == held && wrapper.is_none())
+                })
+            }
+            _ => false,
+        });
         let method = match wrapper {
             Some(_) => Some("construct"),
             None => member(value).and_then(ast::member_str),
@@ -1304,11 +817,8 @@ impl<'a> Script<'a> {
         }
         if let Some(MemberExpression::ComputedMemberExpression(slot)) =
             assigned_member(&assignment.left)
-            && let Expression::Identifier(array) = &slot.object
-            && let Some(index) =
-                number(&slot.expression, &self.appliers.constants).and_then(ast::array_index)
+            && let Some(slot) = self.array_slot(slot)
         {
-            let slot = (js.binding(array), index);
             match method {
                 Some("construct") => self.construct_slots.push((slot, wrapper)),
                 Some("apply") => self.apply_slots.push(slot),
@@ -1317,68 +827,80 @@ impl<'a> Script<'a> {
         }
     }
 
-    fn function(&self, callee: Callee<'a>) -> Result<Body<'a>> {
-        match callee {
-            Callee::Binding(binding) => self
-                .functions
+    /// Returns the frames of a handler's object construction: `function`'s, named `frame`, and
+    /// those of helpers. Uses the single construction site, preferring `Reflect.construct` over
+    /// `new` without arguments.
+    fn construction(&self, function: &Body<'a>, frame: &Name) -> Result<Chain> {
+        let scope = Scope::new(function, &self.appliers);
+        let mut found = Vec::new();
+        for call in calls_of(self.js(), function) {
+            let target = scope.target(call)?;
+            // Find `Reflect.construct` in a binding or array slot, called directly or through a
+            // helper.
+            let script = self;
+            let named = script
+                .constructs
                 .iter()
-                .find(|(name, _)| *name == binding)
-                .map(|(_, function)| *function),
-            Callee::Original(index) => self
-                .appliers
-                .originals
-                .get(index)
-                .map(|original| original.body),
+                .find(|(callee, _)| target.callee == Some(*callee));
+            let slotted = script
+                .construct_slots
+                .iter()
+                .find(|(slot, _)| target.slot == Some(*slot));
+            let wrapper = named.map(|(_, wrapper)| wrapper);
+            if let Some(wrapper) = wrapper.or(slotted.map(|(_, wrapper)| wrapper)) {
+                // A forwarding closure adds its frame above the handler's call.
+                let mut frames: Vec<Call> = wrapper.iter().cloned().collect();
+                frames.extend(target.frames(frame.clone()));
+                found.push(frames);
+            }
         }
-        .with_context(|| format!("missing original function {}", self.appliers.name(callee)))
+        let reflected = !found.is_empty();
+        if !reflected {
+            #[derive(Default)]
+            struct News(Vec<Site>);
+            impl<'a> Visit<'a> for News {
+                fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
+                fn visit_class(&mut self, _: &Class<'a>) {}
+                fn visit_object_property(&mut self, property: &ObjectProperty<'a>) {
+                    walk_property(self, property);
+                }
+                // Ignore guard exceptions; they do not produce the handler's constructed value.
+                fn visit_throw_statement(&mut self, _: &ThrowStatement<'a>) {}
+                fn visit_new_expression(&mut self, construction: &NewExpression<'a>) {
+                    if construction.arguments.is_empty() {
+                        self.0.push(Site {
+                            v8: construction.span.start,
+                            jsc: construction.callee.span().end,
+                        });
+                    }
+                    walk::walk_new_expression(self, construction);
+                }
+            }
+            let mut news = News::default();
+            function.visit(&mut news);
+            for site in news.0 {
+                found.push(vec![Call {
+                    name: frame.clone(),
+                    site,
+                }]);
+            }
+        }
+        if found.len() > 1 {
+            bail!("a constructor handler constructs in several places");
+        }
+        let Some(frames) = found.pop() else {
+            bail!("the handler {} constructs nothing", frame.v8);
+        };
+        Ok(Chain { frames, reflected })
     }
 
-    /// Returns frames for the function `callee` if it forwards a method call. Allows local
-    /// variable declarations before the return.
-    fn method_forwarder(&self, callee: Callee<'a>) -> Option<Vec<Call>> {
-        let function = self.function(callee).ok()?;
-        let parameters = function.parameters()?;
-        let [method, receiver, ..] = parameters.as_slice() else {
+    /// Reads `array[index]` with a constant index.
+    fn array_slot(&self, member: &ComputedMemberExpression<'a>) -> Option<(Binding<'a>, usize)> {
+        let Expression::Identifier(array) = &member.object else {
             return None;
         };
-        let mut statements = function.plain_statements()?;
-        let Statement::ReturnStatement(returned) = statements.next_back()? else {
-            return None;
-        };
-        if !statements.all(|statement| {
-            matches!(statement, Statement::VariableDeclaration(declaration)
-                if !declaration.kind.is_using())
-        }) {
-            return None;
-        }
-        let mut value = returned.argument.as_ref()?.without_parentheses();
-        if let Expression::SequenceExpression(sequence) = value {
-            value = sequence.expressions.last()?.without_parentheses();
-        }
-        let Expression::CallExpression(call) = value else {
-            return None;
-        };
-        let name = self.appliers.name(callee);
-        let target = Scope::new(name, &function, &self.appliers)
-            .target(call)
-            .ok()?;
-        // Compare bindings so a nested function with the same name as a native apply
-        // alias cannot be mistaken for that alias. Some builds keep the alias in an array slot.
-        let native = match (target.callee, target.slot) {
-            (Some(callee), _) => self.function(callee).is_err() || self.applies.contains(&callee),
-            (None, Some(slot)) => self.apply_slots.contains(&slot),
-            (None, None) => false,
-        };
-        if !native {
-            return None;
-        }
-        let [first, second, ..] = handed(Arguments::of(call), &target)?[..] else {
-            return None;
-        };
-        let constants = &self.appliers.constants;
-        (first.callee(constants) == Some(Callee::symbol(*method))
-            && second.callee(constants) == Some(Callee::symbol(*receiver)))
-        .then(|| target.frames(Name::same(name.to_owned())))
+        let index = number(&member.expression, &self.appliers.constants)?;
+        Some((self.js().binding(array), ast::array_index(index)?))
     }
 }
 
@@ -1410,13 +932,6 @@ struct Arguments<'a, 'c> {
 }
 
 impl<'a, 'c> Arguments<'a, 'c> {
-    fn of(call: &'a CallExpression<'a>) -> Self {
-        Self {
-            list: &call.arguments,
-            copies: None,
-        }
-    }
-
     /// Reads an argument, resolving it through the copies unless it is an array literal.
     fn argument(&self, argument: &'a Argument<'a>) -> Operand<'a> {
         let expression = ast::argument_expression(argument);
@@ -1482,32 +997,6 @@ fn handed<'a>(arguments: Arguments<'a, '_>, target: &Invocation<'a>) -> Option<V
     };
     let start = operands.len().checked_sub(target.passed?)?;
     Some(operands[start..].to_vec())
-}
-
-/// Checks whether `call` forwards two captured values followed by `function`'s leading
-/// parameters, as a closure-factory listener does. The function may also declare trailing
-/// parameters used as local variables.
-fn forwards_parameters<'a>(
-    constants: &Constants<'a>,
-    function: &Body<'a>,
-    call: &'a CallExpression<'a>,
-    target: &Invocation<'a>,
-) -> bool {
-    let (Some(handed), Some(parameters)) =
-        (handed(Arguments::of(call), target), function.parameters())
-    else {
-        return false;
-    };
-    let Some(forwarded) = handed.get(2..) else {
-        return false;
-    };
-    forwarded.len() <= parameters.len()
-        && forwarded
-            .iter()
-            .zip(parameters)
-            .all(|(argument, parameter)| {
-                argument.callee(constants) == Some(Callee::symbol(parameter))
-            })
 }
 
 /// Arrays a function fills with names before reading them back, such as `g = [f, a]` read as
@@ -1594,46 +1083,6 @@ fn call_position(call: &CallExpression<'_>) -> u32 {
         Expression::Identifier(_) | Expression::Super(_) => call.span.start,
         _ => arguments_position(call),
     }
-}
-
-/// Finds the first call in a dispatch case.
-struct Case<'a> {
-    span: Span,
-    call: &'a CallExpression<'a>,
-}
-
-fn cases_of<'a>(js: ast::Script<'a>, function: &Body<'a>) -> Vec<Case<'a>> {
-    struct Cases<'a> {
-        js: ast::Script<'a>,
-        found: Vec<Case<'a>>,
-    }
-    // Visitors inspect only the supplied body. Skip nested functions and classes, but include
-    // arrows.
-    impl<'a> Visit<'a> for Cases<'a> {
-        fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
-        fn visit_class(&mut self, _: &Class<'a>) {}
-        fn visit_object_property(&mut self, property: &ObjectProperty<'a>) {
-            walk_property(self, property);
-        }
-        fn visit_switch_case(&mut self, case: &SwitchCase<'a>) {
-            if case.test.is_some() {
-                let case = self.js.lend(case, AstKind::as_switch_case);
-                if let Some(&call) = calls_in(self.js, &case.consequent).first() {
-                    self.found.push(Case {
-                        span: case.span,
-                        call,
-                    });
-                }
-            }
-            walk::walk_switch_case(self, case);
-        }
-    }
-    let mut cases = Cases {
-        js,
-        found: Vec::new(),
-    };
-    function.visit(&mut cases);
-    cases.found
 }
 
 /// Calls made by a function's own body, excluding nested functions.
@@ -1768,10 +1217,10 @@ fn applier<'a>(function: &Body<'a>, constants: &Constants<'a>) -> Option<Selecti
             return false;
         };
         member(call.callee.without_parentheses()).is_some()
-            && is(constants.binding(ast::argument_expression(first)), applied)
+            && is(copies.resolve(ast::argument_expression(first)), applied)
             && rest
                 .first()
-                .is_some_and(|list| is(constants.binding(ast::argument_expression(third)), list))
+                .is_some_and(|list| is(copies.resolve(ast::argument_expression(third)), list))
     };
     let cases: Vec<(f64, Site)> = switch
         .cases
@@ -1890,8 +1339,6 @@ enum Holder<'a> {
 /// A function's local aliases, string constants, and forwarders.
 struct Scope<'a, 's> {
     appliers: &'s Appliers<'a>,
-    /// V8's name prefix for functions assigned here, such as `Owner.`.
-    prefix: String,
     forwarders: Forwarders<'a>,
     /// Assignment count for each storage location. Only values assigned once are known.
     assigned: HashMap<Holder<'a>, usize>,
@@ -1909,16 +1356,9 @@ struct Forwarder {
 }
 
 impl<'a, 's> Scope<'a, 's> {
-    /// `name` is empty for anonymous functions. V8 prefixes the names of functions assigned
-    /// inside a capitalized function with its name, as it does for constructors.
-    fn new(name: &str, function: &Body<'a>, appliers: &'s Appliers<'a>) -> Self {
+    fn new(function: &Body<'a>, appliers: &'s Appliers<'a>) -> Self {
         let mut scope = Self {
             appliers,
-            prefix: if name.starts_with(char::is_uppercase) {
-                format!("{name}.")
-            } else {
-                String::new()
-            },
             forwarders: Forwarders::default(),
             assigned: HashMap::new(),
             aliases: HashMap::new(),
@@ -2361,20 +1801,15 @@ impl<'a> Visit<'a> for Scope<'a, '_> {
                     self.bind(slot, &assignment.right);
                 } else if let Expression::FunctionExpression(function) = &assignment.right
                     && let Some(object) = self.holder(Operand::Expression(member.object()))
-                    && let Some(path) = inferred_path(member.object())
                     && let Some(name) = ast::member_str(member)
                 {
-                    // V8 infers the name of an anonymous function from the member it is
-                    // assigned to.
-                    let path = format!("{}{path}", self.prefix);
-                    let (inferred, method) =
-                        if matches!(member, MemberExpression::ComputedMemberExpression(_)) {
-                            let inferred = format!("{path}.<computed>");
-                            (inferred.clone(), format!("{inferred} [as {name}]"))
-                        } else {
-                            let inferred = format!("{path}.{name}");
-                            (inferred.clone(), inferred)
-                        };
+                    let inferred = callback::inferred_name(self.appliers, function.node_id.get());
+                    let method = if matches!(member, MemberExpression::ComputedMemberExpression(_))
+                    {
+                        format!("{inferred} [as {name}]")
+                    } else {
+                        inferred.clone()
+                    };
                     let frames =
                         |name: String| self.forwarder(Body::of(function), Name::anonymous(name));
                     if let (Some(method), Some(plain)) = (frames(method), frames(inferred)) {
@@ -2399,85 +1834,19 @@ impl<'a> Visit<'a> for Scope<'a, '_> {
     }
 }
 
-/// Returns the V8 name inferred from an assignment target: `object` for an object or
-/// `array.<computed>` for an array slot.
-fn inferred_path(object: &Expression<'_>) -> Option<String> {
-    match object.without_parentheses() {
-        Expression::Identifier(name) => Some(name.name.to_string()),
-        Expression::ComputedMemberExpression(member) => {
-            let Expression::Identifier(array) = &member.object else {
-                return None;
-            };
-            Some(format!("{}.<computed>", array.name))
-        }
-        _ => None,
-    }
-}
-
-/// Finds runner calls from closure-factory listeners, including calls made through helpers, and
-/// records calls it cannot resolve. Each listener forwards its captured machine and layout
-/// followed by its own arguments.
-struct Listeners<'a, 's> {
-    runner: Callee<'a>,
-    appliers: &'s Appliers<'a>,
-    found: Vec<Result<Invocation<'a>>>,
-}
-
-impl<'a> Visit<'a> for Listeners<'a, '_> {
-    fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
-        let js = self.appliers.js();
-        let function = js.lend(function, AstKind::as_function);
-        let body = Body::of(function);
-        let scope = Scope::new("", &body, self.appliers);
-        for call in calls_of(js, &body) {
-            match scope.target(call) {
-                // A listener passes the captured machine and layout, then its own
-                // parameters. Other scopes may reuse the runner's name for another function,
-                // and the message handler starts the runner with computed arguments.
-                Ok(mut target)
-                    if target.callee == Some(self.runner)
-                        && forwards_parameters(&self.appliers.constants, &body, call, &target) =>
-                {
-                    target.passed = target.passed.map(|passed| passed - 2);
-                    self.found.push(Ok(target));
-                }
-                Ok(_) => {}
-                Err(error) => self.found.push(Err(error)),
-            }
-        }
-        walk::walk_function(self, function, flags);
-    }
-
-    fn visit_object_property(&mut self, property: &ObjectProperty<'a>) {
-        walk_property(self, property);
-    }
-
-    fn visit_method_definition(&mut self, method: &MethodDefinition<'a>) {
-        walk_method(self, method);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The decoded program captured during deobfuscation equals the one decoding alone
-    /// produces, for a saved script named by `CFSOLVE_CAPTURE_SCRIPT`.
+    /// The program decoded beside the deobfuscation is there for stacks, from the same source.
     #[test]
-    fn captures_the_decoded_program() {
-        let Some(path) = std::env::var_os("CFSOLVE_CAPTURE_SCRIPT") else {
-            return;
-        };
-        let source = std::fs::read_to_string(path).expect("the capture script is readable");
-        // The debug form includes spans and semantic IDs.
-        let debug = |decoded: &ParsedScript| format!("{:?}", decoded.script().program);
-        let (_, cases) = deobfuscate_with_cases(source.clone()).unwrap();
-        let captured = debug(&cases.decoded.unwrap());
-        let alone = debug(&deobfuscate::decode(source).unwrap());
-        assert!(
-            captured == alone,
-            "the captured program differs from the decoded one"
-        );
+    fn decodes_the_script_beside_its_deobfuscation() {
+        let source = "function f() { return g('a' + 'b'); }".to_owned();
+        let (_, original_calls) = deobfuscate_with_calls(source.clone()).unwrap();
+        let decoding = original_calls.decoded.unwrap();
+        for _ in 0..2 {
+            assert_eq!(decoding.script().unwrap().script().source, source);
+        }
     }
 
     #[test]
@@ -2494,49 +1863,13 @@ mod tests {
         }
     }
 
-    /// Checks a method forwarder that applies through a local object's helper, which reads
-    /// arguments from an array. V8 prefixes the helper's name with the object and the enclosing
-    /// function's capitalized name.
     #[test]
-    fn method_forwarders_may_apply_through_a_local_object() {
-        let source = "var B=Reflect.apply;\
-            function S(a,n){return a.slice(n)}\
-            function PA(f,r){var o,q;return o={},\
-            o['k']=function(a,b,c,d,g){return g=[b,d],true,a(g[0],c,g[1])},\
-            o['s']=function(a,b,c,g){return g=[c,a,b],(0,g[1])(g[2],g[0])},\
-            q=o,q['k'](B,f,r,q['s'](S,arguments,2))}";
+    fn appliers_may_pack_what_they_apply_into_an_array() {
+        let source = "function o(s,f,l){var m,p;switch(m='apply',p=[s,l,f],p[0]^5){case 6:return Reflect[m](p[2],void 0,p[1])}} function caller(){o(3,g,[1,2])}";
         with_script(source, |script| {
-            let frames = script.method_forwarder(binding(script, "PA")).unwrap();
-            assert_eq!(v8_names(&frames), ["PA.o.<computed> [as k]", "PA"]);
-            assert!(script.method_forwarder(binding(script, "S")).is_none());
-        });
-    }
-
-    /// Checks method forwarders that call a `Reflect.apply` alias kept in an array slot, directly
-    /// or through a selector helper. Other slots are not apply aliases.
-    #[test]
-    fn method_forwarders_may_apply_through_an_array_slot() {
-        let source = "var G=[];G[2]=Reflect.apply;G[3]=function(){};\
-            function W(s,f,a,b,c){switch(s^1){case 0:return f(a,b,c)}}\
-            function D(f,r,a){return(0,G[2])(f,r,[a])}\
-            function H(f,r,a,b){return W(1,G[2],f,r,[a,b])}\
-            function O(f,r,a){return(0,G[3])(f,r,[a])}";
-        with_script(source, |script| {
-            let cases: [(&str, &[&str]); 2] = [("D", &["D"]), ("H", &["W", "H"])];
-            for (forwarder, expected) in cases {
-                let frames = script
-                    .method_forwarder(binding(script, forwarder))
-                    .expect("`G[2]` holds `Reflect.apply`, so the call is a method forwarder");
-                assert_eq!(
-                    v8_names(&frames),
-                    expected,
-                    "frames of forwarder {forwarder}"
-                );
-            }
-            assert!(
-                script.method_forwarder(binding(script, "O")).is_none(),
-                "`G[3]` holds a plain function, not `Reflect.apply`"
-            );
+            let target = first_target(script, "caller");
+            assert_eq!(script.appliers.name(target.callee.unwrap()), "g");
+            assert_eq!(v8_names(&target.helpers), ["o"]);
         });
     }
 
@@ -2545,7 +1878,7 @@ mod tests {
         let source = "function outer(){function h(){wrong()} h()} function h(){right()} function caller(){h()}";
         with_script(source, |script| {
             let target = first_target(script, "caller");
-            let handler = script.function(target.callee.unwrap()).unwrap();
+            let handler = function(script, target.callee.unwrap());
             let call = calls_of(script.js(), &handler)[0];
             let callee = Operand::Expression(&call.callee)
                 .callee(&script.appliers.constants)
@@ -2555,34 +1888,14 @@ mod tests {
     }
 
     #[test]
-    fn shadowed_appliers_and_runners_are_distinct_bindings() {
-        let source = "function runner(){} function j(s,f,a){switch(5^s){case 6:return Reflect.apply(f,void 0,a)}} function outer(){function j(){} function runner(){} j(3,f,[]);return function(a){runner(vm,layout,a);j(3,f,[])}} function real(a){runner(vm,layout,a)}";
+    fn a_shadowed_applier_is_a_distinct_binding() {
+        let source = "function j(s,f,a){switch(5^s){case 6:return Reflect.apply(f,void 0,a)}} function outer(){function j(){} j(3,f,[])}";
         with_script(source, |script| {
-            let runner = first_target(script, "real").callee.unwrap();
-            let mut listeners = Listeners {
-                runner,
-                appliers: &script.appliers,
-                found: Vec::new(),
-            };
-            // Visit every collected function, including the anonymous listener inside outer.
-            for (_, function) in script.js().named_functions() {
-                listeners.visit_function(function, ScopeFlags::Function);
-            }
-            assert_eq!(listeners.found.len(), 1);
             let target = first_target(script, "outer");
             assert!(target.helpers.is_empty());
             assert_eq!(target.passed, Some(3));
             let callee = target.callee.expect("the call has a named callee");
             assert!(!script.appliers.helpers.contains_key(&callee));
-        });
-    }
-
-    #[test]
-    fn native_apply_alias_does_not_match_a_shadowed_function() {
-        let source = "var B=Reflect.apply; function outer(){function B(){} function wrong(f,r){return B(f,r,[])}} function good(f,r){return B(f,r,[])}";
-        with_script(source, |script| {
-            assert!(script.method_forwarder(binding(script, "wrong")).is_none());
-            assert!(script.method_forwarder(binding(script, "good")).is_some());
         });
     }
 
@@ -2597,55 +1910,6 @@ mod tests {
         });
     }
 
-    /// The runner calls the run function directly, or assigns pc/key in a sequence before
-    /// calling it through a selector helper, as `return k = 0, j(3, run, new M(p), k, k, []);`.
-    #[test]
-    fn finds_the_runner_directly_or_through_a_sequence_and_helper() {
-        for install in [
-            "return run(new M(p),0,67,[]);",
-            "var k;return k=0,j(3,run,new M(p),k,k,[]);",
-        ] {
-            let source = format!(
-                "function j(s,f,a,b,c,d){{switch(5^s){{case 6:return f(a,b,c,d)}}}}\
-                 function run(m,pc,key,cells){{}}\
-                 function outer(O){{class M{{}} O.entry=function(p){{{install}}}}}"
-            );
-            with_script(&source, |script| {
-                let found = RunFunction::installed(script).unwrap();
-                assert_eq!(found.class, "M", "{source}");
-                assert_eq!(script.appliers.name(found.name), "run", "{source}");
-            });
-        }
-    }
-
-    /// A response handler runs a returned script as `new Function(code)(x, y)` and calls a
-    /// returned program with the same arguments, here through a forwarder that copies them,
-    /// directly, or through a forwarder detached by discarding a local. Calls passing other
-    /// arguments, or a defined function, are not program calls, nor is a call in a function
-    /// that runs no returned script.
-    #[test]
-    fn finds_the_handlers_call_of_a_returned_program() {
-        let source = "var k=function(f,a,b){var c;return c=[a],f(c[0],b)};function g(){}\
-            function s(){var r;r=M.c(`AAAA`,M),k(r,x,y)}\
-            function h(){var p;if(z)new F(t)(x,y);else{p=M.c(t,M);(0,k)(p,x,y)}k(p,x,w);k(g,x,y)}\
-            function d(){var p;if(z)new F(t)(x,y);else p(x,y)}\
-            function l(){var p,q=[];if(z)new F(t)(x,y);else(q,k)(p,x,y)}";
-        with_script(source, |script| {
-            let found = program_calls(script);
-            let [(forwarded, through), (direct, called), (detached, local)] = &found[..] else {
-                panic!("expected three program calls, found {}", found.len());
-            };
-            assert_eq!((*forwarded, *direct, *detached), (2, 2, 2));
-            assert_eq!(v8_names(through), ["k", PROGRAM_CALLER]);
-            assert_eq!(v8_names(called), [PROGRAM_CALLER]);
-            assert_eq!(v8_names(local), ["k", PROGRAM_CALLER]);
-            let at = |position: u32| &source[position as usize..][..3];
-            assert_eq!(at(through[0].site.jsc), "(c[");
-            assert_eq!(at(through[1].site.jsc), "(p,");
-            assert_eq!(at(called[0].site.jsc), "(x,");
-        });
-    }
-
     /// Decodes `source` and analyzes it.
     fn with_script<T>(source: &str, read: impl for<'a> FnOnce(&Script<'a>) -> T) -> T {
         let decoded = deobfuscate::decode(source.to_owned()).unwrap();
@@ -2654,12 +1918,26 @@ mod tests {
 
     /// The binding of the script function named `name`.
     fn binding<'a>(script: &Script<'a>, name: &str) -> Callee<'a> {
-        let (binding, _) = script
-            .functions
-            .iter()
+        let functions = script.js().named_functions();
+        let (binding, _) = functions
+            .into_iter()
             .find(|(binding, _)| script.js().name(*binding) == name)
             .unwrap();
-        Callee::Binding(*binding)
+        Callee::Binding(binding)
+    }
+
+    /// The function a call resolves to.
+    fn function<'a>(script: &Script<'a>, callee: Callee<'a>) -> Body<'a> {
+        match callee {
+            Callee::Binding(binding) => script
+                .js()
+                .named_functions()
+                .into_iter()
+                .find(|(name, _)| *name == binding)
+                .map(|(_, function)| Body::of(function))
+                .unwrap(),
+            Callee::Original(index) => script.appliers.originals[index].body,
+        }
     }
 
     fn v8_names(calls: &[Call]) -> Vec<&str> {
@@ -2668,9 +1946,9 @@ mod tests {
 
     /// Returns the target of the first call in the script function named `name`.
     fn first_target<'a>(script: &Script<'a>, name: &str) -> Invocation<'a> {
-        let function = script.function(binding(script, name)).unwrap();
+        let function = function(script, binding(script, name));
         let call = calls_of(script.js(), &function)[0];
-        Scope::new(name, &function, &script.appliers)
+        Scope::new(&function, &script.appliers)
             .target(call)
             .unwrap()
     }
@@ -2691,7 +1969,7 @@ mod tests {
             let original = first_target(script, "other").callee.unwrap();
             assert!(matches!(original, Callee::Original(_)));
             assert_eq!(script.appliers.name(original), "e");
-            let function = script.function(original).unwrap();
+            let function = function(script, original);
             let call = calls_of(script.js(), &function)[0];
             let callee = Operand::Expression(&call.callee)
                 .callee(&script.appliers.constants)

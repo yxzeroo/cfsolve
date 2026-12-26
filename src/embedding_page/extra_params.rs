@@ -7,14 +7,16 @@ use oxc::ast_visit::{Visit, walk};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::candidates;
 use crate::challenge::reduced_timing::{Entry, ResourceTiming};
-use crate::embedding_page::page::{Layout, PageSignals, RenderedPage};
+use crate::embedding_page::page::{Layout, PageSignals, Params, RenderedPage};
 use crate::embedding_page::render_sample::RenderSample;
 use crate::engine::Engine;
 use crate::js::ast::{self, ParsedScript};
 use crate::js::{JsValue, json};
-use crate::resource_timing::{NEXT_HOP_PROTOCOL, Phases, ResourceMeasurement};
-use crate::{candidates, random_id};
+use crate::performance_clock::{PerformanceClock, Resolution};
+use crate::random_id::{self, below};
+use crate::resource_timing::{LoadTiming, NEXT_HOP_PROTOCOL, Phases, ResourceMeasurement};
 
 /// Loader timestamps from `Date.now()`, in milliseconds since the loader started. Loaded from
 /// the fingerprint's `timeline` section, based on a browser capture.
@@ -36,6 +38,29 @@ pub(crate) struct Timeline {
     pub collect_start: i64,
     /// The message was posted.
     pub sent: i64,
+}
+
+impl Timeline {
+    /// These timestamps with other waits: for the page's call, for the iframe to load and for the
+    /// iframe to ask.
+    #[must_use]
+    pub(crate) fn varied(&self) -> Self {
+        let called = random_id::vary(self.implicit_render);
+        let loaded = called + self.render_end - self.implicit_render
+            + random_id::vary(self.init_start - self.render_end);
+        let since_call = |mark: i64| called + mark - self.implicit_render;
+        let since_load = |mark: i64| loaded + mark - self.init_start;
+        Self {
+            script_fetch: self.script_fetch,
+            implicit_render: called,
+            render_start: since_call(self.render_start),
+            render_end: since_call(self.render_end),
+            init_start: loaded,
+            params_start: since_load(self.params_start),
+            collect_start: since_load(self.collect_start),
+            sent: since_load(self.sent),
+        }
+    }
 }
 
 /// Loader script details observed by the embedding page.
@@ -116,6 +141,38 @@ impl ApiScript {
             render_sample,
             source: source.to_owned(),
         })
+    }
+
+    /// Places the loader's fetch, `load`, on the clock of the page that `navigation` opened, as
+    /// its resource timing entry reports it.
+    pub(crate) fn place(
+        &mut self,
+        load: &LoadTiming,
+        navigation: &LoadTiming,
+        resolution: Resolution,
+    ) {
+        let clock = PerformanceClock::from_epoch_origin(navigation.started_ms, resolution);
+        let started_us = load.started_ms * 1000 + (load.started_sub_ms * 1000.0) as i64;
+        let start = clock.at_epoch_us(started_us);
+        let duration = clock.at_epoch_us(started_us + (load.duration_ms * 1000.0) as i64) - start;
+        self.start_time_ms = start;
+        self.response.duration_ms = duration;
+        // Chrome sends the request 2 to 3 ms after the fetch starts, and has the body about 1 ms
+        // after the response starts, however long the server takes.
+        let chromium = matches!(
+            resolution,
+            Resolution::Chromium | Resolution::ChromiumIsolated
+        );
+        if chromium && duration > 10.0 {
+            let (lead, tail) = (
+                1.9 + below(110) as f64 / 100.0,
+                0.6 + below(70) as f64 / 100.0,
+            );
+            self.response.phases = Phases {
+                request: (duration - lead - tail) / duration,
+                response: tail / duration,
+            };
+        }
     }
 
     /// The loader's URL as `engine` names it in stacks.
@@ -403,21 +460,32 @@ pub(crate) fn collect<'page>(
 /// The widget's first iframe URL, with an empty challenge variant, which later responses may
 /// supply.
 pub(crate) fn iframe_url(page: &RenderedPage, script: &ApiScript) -> Result<Url> {
-    let params = &page.params;
+    let origin = script.url.origin().ascii_serialization();
+    widget_url(&page.params, &page.widget_id, &origin, &script.variant)
+}
+
+/// The iframe address of the widget `widget_id`, from the loader's origin and route.
+pub(crate) fn widget_url(
+    params: &Params,
+    widget_id: &str,
+    origin: &str,
+    route: &str,
+) -> Result<Url> {
     let feedback = if params.feedback_enabled {
         "fbE"
     } else {
         "fbD"
     };
-    let origin = script.url.origin().ascii_serialization();
-    let route = &script.variant;
     let mut url = Url::parse(&format!(
         "{origin}/cdn-cgi/challenge-platform/h/{route}/turnstile/f/av0/rch/{}/{}/{}/{feedback}/new/{}",
-        page.widget_id, params.sitekey, params.theme, params.size
+        widget_id, params.sitekey, params.theme, params.size
     ))
     .context("building the challenge iframe URL")?;
     let mut query = url.query_pairs_mut();
     query.append_pair("lang", &params.language);
+    if let Some(feedback) = &params.page_feedback {
+        query.append_pair("cpfb", feedback);
+    }
     for (key, value) in [
         ("offlabel_show_privacy", params.offlabel_show_privacy),
         ("offlabel_show_help", params.offlabel_show_help),

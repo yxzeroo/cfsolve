@@ -11,7 +11,7 @@ use super::{HashMap, HashSet, ast};
 pub(super) fn unread(replaced: &HashMap<Id, usize>, analysis: &Analysis<'_>) -> HashSet<Id> {
     replaced
         .iter()
-        .filter(|&(id, &count)| count == analysis.bindings.references(id))
+        .filter(|&(id, &count)| count == analysis.bindings().references(id))
         .map(|(&id, _)| id)
         .collect()
 }

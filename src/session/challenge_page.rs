@@ -9,7 +9,7 @@ use wreq::StatusCode;
 
 use super::Sink;
 use super::channel::{Channel, Origin, Stage, Submission};
-use super::initial::{self, EmbeddingPage, FirstPayload};
+use super::initial::{self, EmbeddingPage, FirstPayload, LoaderRequest};
 use super::timing::Timer;
 use super::widget::{Clearance, Completion, Embedding, WidgetSession};
 use crate::browser::Page;
@@ -20,16 +20,16 @@ use crate::challenge::reduced_timing::{Entry, ResourceTiming};
 use crate::challenge::source::InitialRequest;
 use crate::challenge::state::{Intervals, ScriptState};
 use crate::embedding_page::challenge_page::WIDGET_HOST;
-use crate::embedding_page::extra_params;
 use crate::embedding_page::page::{Params, RenderedPage};
 use crate::embedding_page::render_sample::RenderSample;
 use crate::engine::{self, Engine, Lines};
 use crate::error::Refused;
 use crate::http::{self, BrowserClient, ReferrerPolicy, ScriptLoad};
 use crate::js::{JsValue, Payload, Window};
+use crate::performance_clock::Skipped;
 use crate::resource_timing::{LoadTiming, Phases, ResourceMeasurement};
 use crate::script::Source;
-use crate::stage2::call_stack::{self, CaseOpcodes, ScriptPosition};
+use crate::stage2::call_stack::{self, OriginalCalls, ScriptPosition};
 use crate::stage2::challenge_page::{self, Form, Settled, WidgetProgram};
 use crate::stage2::payload::{Environment, State};
 use crate::{embedding_page, performance_clock};
@@ -56,6 +56,8 @@ pub(crate) struct OrchestratorSession {
     widget: WidgetProgram,
     /// When the widget program created its record.
     record_started_ms: i64,
+    /// What the page had skipped when it rendered the widget.
+    skipped: Skipped,
     callback_ms: i64,
     /// Page navigation and subsequent orchestrator, loader, and icon requests.
     navigation: LoadTiming,
@@ -65,13 +67,17 @@ pub(crate) struct OrchestratorSession {
     phases: Phases,
 }
 
-/// Builds the orchestrator's first payload, with frame-check results and timestamps based on
-/// build time, since no `extraParams` merge happens.
+/// How long after its script the orchestrator starts to collect, as Chrome captures show.
+const STARTUP_MS: i64 = 54;
+
+/// Builds the orchestrator's first payload, with frame-check results and timestamps based on when
+/// its script arrived, `arrived_ms`, since no `extraParams` merge happens.
 pub(crate) fn first_payload(
     sink: &dyn Sink,
     source: &Source,
     page: &Url,
     intervals: &Intervals,
+    arrived_ms: i64,
 ) -> Result<FirstPayload> {
     let prepared = PreparedSession::try_new(source, page)?;
     let state = prepared.state()?;
@@ -84,33 +90,29 @@ pub(crate) fn first_payload(
         |options| {
             let framing = orchestrator::frame_options(source, options);
             options.extend(framing);
-            (None, performance_clock::epoch_ms())
+            let ready = performance_clock::epoch_ms() + 5 - intervals.sent_after();
+            (None, (arrived_ms + STARTUP_MS).max(ready))
         },
     )
 }
 
-/// Rebuilds the stack sampled by the loader during the orchestrator's `turnstile.render` call.
-/// Includes loader frames and session-script frames from the VM's method call out to the
-/// orchestrator's response handler, which starts the widget program.
-///
-/// The orchestrator requests the loader before its first POST, so the loader is ready when the
-/// widget program arrives. The program then renders as it starts, under its own exception
-/// handler, as Chrome and iOS Safari captures both show. Chrome's stack ends inside the VM, at
-/// V8's frame limit; Safari's continues through the program's listener and the forwarder the
-/// response handler calls it through.
+/// Rebuilds the stack sampled by the loader during the orchestrator's `turnstile.render` call:
+/// the loader's frames, then the session script's, from the VM's method call out to the runner
+/// of the widget program.
 pub(super) fn render_sample(
     loader: &str,
     loader_url: &Url,
     challenge: &ChallengePage,
     javascript: &str,
-    cases: &CaseOpcodes,
+    original_calls: &OriginalCalls,
     widget: &WidgetProgram,
     engine: Engine,
 ) -> Result<RenderSample> {
     // The session script puts the page's inline script before the orchestrator.
     let (inline_lines, _) = engine::line_and_column(&challenge.javascript(""), Lines::Script);
-    let geometry = call_stack::recover_program_call(javascript, cases, widget.render_call)?
-        .rebased(inline_lines);
+    let geometry =
+        call_stack::recover_program_call(javascript, original_calls, widget.render_call)?
+            .rebased(inline_lines);
     let origin = ScriptPosition {
         url: challenge.orchestrator.to_string(),
         line: 0,
@@ -128,6 +130,7 @@ pub(crate) async fn begin(
     navigation: LoadTiming,
     challenge: ChallengePage,
     referrer_policy: ReferrerPolicy,
+    widget_id: &str,
 ) -> Result<(OrchestratorSession, EmbeddingPage)> {
     sink.save("page.html", challenge.html.as_bytes())?;
     let pacing = &page.orchestrator_pacing;
@@ -135,6 +138,7 @@ pub(crate) async fn begin(
     let script =
         http::fetch_orchestrator(client, &challenge.orchestrator, &challenge.loading).await?;
     let script_fetch = timer.overall(challenge.orchestrator.as_str(), script.len() as u64);
+    let arrived_ms = performance_clock::epoch_ms();
     sink.save("orchestrator.js", script.as_bytes())?;
     // The orchestrator's header shows the site's icon as it starts. Deobfuscation runs on its
     // own thread meanwhile.
@@ -149,18 +153,24 @@ pub(crate) async fn begin(
         "Fetched the {}-byte orchestrator; deobfuscating it with the page's options",
         script.len()
     ));
-    let ((text, cases), icon) =
+    let ((text, original_calls), icon) =
         tokio::try_join!(initial::deobfuscate(sink, javascript.clone()), icon)?;
     sink.save("orchestrator.deobfuscated.js", text.as_bytes())?;
     let source = Source::try_new(&text).context("parsing the deobfuscated orchestrator")?;
 
     let intervals = &pacing.intervals;
-    let mut first = first_payload(sink, &source, &challenge.url, intervals)?;
+    let mut first = first_payload(sink, &source, &challenge.url, intervals, arrived_ms)?;
     let options = &first.program.request.options;
-    let send_at = first.marked_ms + intervals.handoff + 1 + intervals.send;
+    let send_at = first.send_at;
+    let started_ms = send_at - intervals.sent_after();
+    let script_fetch = script_fetch.finishing_at(started_ms - STARTUP_MS);
     payload::append_send_time_at(&mut first.plaintext, &first.state, options, send_at);
+    let mut globals = first.window.clone();
+    globals.extend(first.globals.clone());
     let submission = Submission {
         plaintext: first.plaintext,
+        globals,
+        results: None,
         send_at,
     };
     let encoder = first.program.session_encoder()?;
@@ -171,7 +181,27 @@ pub(crate) async fn begin(
         request: &first.program.request,
         encoder: &encoder,
     };
-    let returned = channel.submit(&submission, Stage::Orchestrator).await?;
+    // The orchestrator requests the loader as it starts, and does not wait for it.
+    let loader = orchestrator::loader_url(&source, options)?;
+    let load = initial::fetch_loader(
+        client,
+        LoaderRequest::new(
+            loader.clone(),
+            ScriptLoad::Anonymous,
+            &challenge.url,
+            referrer_policy,
+        ),
+        page,
+        Embedding::ChallengePage,
+        None,
+    );
+    let submitted = channel.submit(&submission, Stage::Orchestrator);
+    let (returned, (mut api, api_fetch)) = tokio::try_join!(submitted, load)?;
+    api.place(
+        &api_fetch,
+        &navigation,
+        Embedding::ChallengePage.clock_resolution(client.engine()),
+    );
     let listing = source.disassemble(&returned.program)?;
     let widget = WidgetProgram::recover(&listing).context("reading the widget program")?;
     let record_started_ms = returned.received_ms + i64::from(pacing.program_startup_ms);
@@ -181,9 +211,8 @@ pub(crate) async fn begin(
     let mut window = first.window;
     window.extend(first.globals);
     window.extend(widget.window.clone());
-    let parameters = widget.render_parameters(options, &window)?;
+    let parameters = widget.render_parameters(options, &window, page.layout.prefers_dark)?;
     sink.json("widget-parameters.json", &parameters)?;
-    let loader = orchestrator::loader_url(&source, options)?;
     // Use the server-selected language from the message table as the document's `lang`.
     let language = orchestrator::language(options)
         .context("the orchestrator's message table names no one language")?;
@@ -193,27 +222,17 @@ pub(crate) async fn begin(
     let rendered = RenderedPage::render_explicit(
         &rendered,
         challenge.url.clone(),
-        &extra_params::widget_id(),
+        widget_id,
         WIDGET_HOST,
         Params::from_render(&parameters)?,
     )?;
-    let (mut api, api_fetch) = initial::fetch_loader(
-        client,
-        loader,
-        ScriptLoad::Anonymous,
-        &challenge.url,
-        referrer_policy,
-        page,
-        Embedding::ChallengePage,
-    )
-    .await?;
     let engine = client.engine();
     match render_sample(
         &api.source,
         api.stack_url(engine),
         &challenge,
         &javascript,
-        &cases,
+        &original_calls,
         &widget,
         engine,
     ) {
@@ -241,6 +260,7 @@ pub(crate) async fn begin(
         window,
         widget,
         record_started_ms,
+        skipped: Skipped::now(),
         callback_ms: pacing.callback_ms.into(),
         navigation,
         loads: vec![script_fetch, api_fetch, icon],
@@ -256,8 +276,11 @@ impl OrchestratorSession {
     pub(crate) async fn clear(
         &self,
         widget: &WidgetSession<'_>,
-        completion: Completion,
+        mut completion: Completion,
     ) -> Result<Clearance> {
+        // The page only skipped its own waits. What the widget skipped would put the page's message
+        // later than the server receives it, which it refuses.
+        completion.received_ms -= self.skipped.restore();
         let (client, sink) = (widget.client, widget.sink);
         let settled = Settled {
             after_challenge: challenge_page::completion_extra(&completion.listing),
@@ -273,7 +296,7 @@ impl OrchestratorSession {
                 &self.navigation,
                 &self.loads,
                 &self.post,
-                &widget.fetched.navigation,
+                &widget.merged.document,
             );
             options.insert(timing.option.clone(), JsValue::Array(entries));
         }
@@ -296,7 +319,12 @@ impl OrchestratorSession {
             request: &self.request,
             encoder: &self.encoder,
         };
-        let submission = Submission { plaintext, send_at };
+        let submission = Submission {
+            plaintext,
+            globals: self.window.clone(),
+            results: self.widget.results.clone(),
+            send_at,
+        };
         let returned = channel.submit(&submission, Stage::Clearance).await?;
         let listing = self.source.disassemble(&returned.program)?;
         let form = Form::recover(&listing).context("reading the clearance program")?;

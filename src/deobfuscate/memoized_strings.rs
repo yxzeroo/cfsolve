@@ -93,7 +93,7 @@ pub(super) fn run<'a>(program: &mut Program<'a>, analysis: &mut Analysis<'a>) ->
         uninitialized: HashSet::default(),
     };
     caches.visit_program(program);
-    let bindings = &analysis.bindings;
+    let bindings = &analysis.bindings();
     let constant: HashSet<Id> = caches
         .values
         .iter()

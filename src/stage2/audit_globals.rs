@@ -30,6 +30,11 @@ pub struct Signature {
     value: Option<String>,
 }
 
+/// The feature of a global holding a name the session draws.
+const SESSION_NAME: &str = "session-name";
+/// Longer strings assigned to globals are tokens of the session.
+const TOKEN_LENGTH: usize = 64;
+
 /// Signatures of the iframe's session-named globals, by name.
 #[derive(Default)]
 pub struct Globals(pub BTreeMap<String, Signature>);
@@ -45,7 +50,7 @@ impl Globals {
             let role = installed.audit_roles.get(name).map(String::as_str);
             let feature = match role {
                 Some(role) => format!("role:{role}"),
-                None if vocabulary::is_hex_name(value) => "session-name".into(),
+                None if vocabulary::is_hex_name(value) => SESSION_NAME.into(),
                 None => format!("value:{value}"),
             };
             let signature = Signature {
@@ -66,6 +71,27 @@ impl Globals {
         let prepared =
             PreparedSession::try_new(source, &Url::parse("https://challenges.cloudflare.com/")?)?;
         let mut globals = Self::installed(&prepared.program().installed);
+        // Session names have no structure of their own. The script reads some of the globals
+        // holding them.
+        let script = source.script();
+        let read: BTreeSet<&str> = script
+            .nodes
+            .iter()
+            .filter_map(|node| {
+                Some(
+                    node.kind()
+                        .as_static_member_expression()?
+                        .property
+                        .name
+                        .as_str(),
+                )
+            })
+            .collect();
+        for (name, signature) in &mut globals.0 {
+            if read.contains(name.as_str()) && signature.features.contains_key(SESSION_NAME) {
+                signature.feature("read".into());
+            }
+        }
         globals.0.extend(Self::recover(source).0);
         Ok(globals)
     }
@@ -97,6 +123,16 @@ impl Globals {
                     .into();
                 }
                 signature.visit_expression(&assignment.right);
+                match assignment.right.without_parentheses() {
+                    Expression::NumericLiteral(number) => {
+                        signature.feature(format!("number:{}", number.value));
+                    }
+                    Expression::StringLiteral(text) if text.value.len() > TOKEN_LENGTH => {
+                        signature.feature("token".into());
+                        signature.value = text.value.as_str().map(str::to_owned);
+                    }
+                    _ => {}
+                }
             }
         }
         globals

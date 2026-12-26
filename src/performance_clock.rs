@@ -14,8 +14,11 @@
 //! milliseconds, giving a measured resolution of 1. Cloudflare's challenge page uses 20 µs
 //! steps calculated in seconds, yielding differences such as `0.01999999999998181`.
 
+use std::cell::Cell;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tokio::{task_local, time};
 
 /// The wall clock, in milliseconds since the epoch, as `Date.now()` reads it.
 #[must_use]
@@ -28,6 +31,69 @@ pub(crate) fn epoch_us() -> i64 {
     since
         .expect("the wall clock reads after the epoch")
         .as_micros() as i64
+        + ahead_us()
+}
+
+task_local! {
+    /// How far a solve's clocks are ahead of real time, in microseconds.
+    static AHEAD_US: Cell<i64>;
+}
+
+/// Runs `solve` with clocks that [`skip`] can move on. Concurrent solves do not share them.
+pub(crate) async fn with_own_clocks<F: Future>(solve: F) -> F::Output {
+    AHEAD_US.scope(Cell::new(0), solve).await
+}
+
+/// How far the clocks are ahead of real time. They only are within [`with_own_clocks`].
+fn ahead_us() -> i64 {
+    AHEAD_US.try_with(Cell::get).unwrap_or(0)
+}
+
+/// Moves this solve's clocks on by `duration`, as if it had waited that long.
+///
+/// The scripts report when each of their steps ran, and those times have to fit how long a
+/// browser takes. The server does not compare them with when the messages arrive.
+///
+/// # Panics
+///
+/// Outside [`with_own_clocks`].
+pub(crate) fn skip(duration: Duration) {
+    AHEAD_US.with(|ahead| ahead.set(ahead.get() + duration.as_micros() as i64));
+}
+
+/// Waits until real time has caught up with this solve's clocks, which stand still meanwhile.
+pub(crate) async fn catch_up() {
+    let ahead = u64::try_from(ahead_us()).unwrap_or(0);
+    if ahead > 0 {
+        time::sleep(Duration::from_micros(ahead)).await;
+        AHEAD_US.with(|ahead| ahead.set(0));
+    }
+}
+
+/// How far a solve's clocks were ahead at some point; see [`Skipped::restore`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Skipped {
+    us: i64,
+}
+
+impl Skipped {
+    pub(crate) fn now() -> Self {
+        Self { us: ahead_us() }
+    }
+
+    /// Sets the clocks to where they would be had nothing been skipped since, and returns by how
+    /// many milliseconds that sets them back. That is negative if real time has caught up since
+    /// with what was skipped before.
+    pub(crate) fn restore(self) -> i64 {
+        let later = ahead_us() - self.us;
+        // Without a solve's own clocks, nothing was skipped.
+        let _ = AHEAD_US.try_with(|ahead| ahead.set(self.us));
+        later / 1000
+    }
+}
+
+fn monotonic_us() -> i64 {
+    real_monotonic_us() + ahead_us()
 }
 
 /// The coarse resolution of contexts that are not cross-origin isolated.
@@ -101,6 +167,12 @@ impl PerformanceClock {
     }
 
     /// Returns `performance.now()` for monotonic time `now_us`.
+    /// The reading at `epoch_us`, in epoch microseconds.
+    #[must_use]
+    pub(crate) fn at_epoch_us(&self, at_us: i64) -> f64 {
+        self.at(monotonic_us() + at_us - epoch_us())
+    }
+
     fn at(&self, now_us: i64) -> f64 {
         let elapsed_us = now_us - self.origin_us;
         let clamped = |interval_us| {
@@ -167,7 +239,7 @@ fn murmur3_fmix64(mut value: u64) -> u64 {
 }
 
 #[cfg(unix)]
-fn monotonic_us() -> i64 {
+fn real_monotonic_us() -> i64 {
     let mut time = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -183,7 +255,7 @@ fn monotonic_us() -> i64 {
 }
 
 #[cfg(windows)]
-fn monotonic_us() -> i64 {
+fn real_monotonic_us() -> i64 {
     use windows_sys::Win32::System::Performance::{
         QueryPerformanceCounter, QueryPerformanceFrequency,
     };
@@ -221,6 +293,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Asserts that `reading` is `expected`, less the clock's jitter or up to a tenth of a second
+    /// more for slow machines.
+    fn assert_about(reading: i64, expected: i64) {
+        let near = expected - 1..expected + 100;
+        assert!(near.contains(&reading), "{reading}, not {expected}");
+    }
+
+    #[tokio::test]
+    async fn skipping_moves_only_the_solve_that_skips() {
+        let real = epoch_ms();
+        let skipping = with_own_clocks(async {
+            let clock = PerformanceClock::started_now(Resolution::Chromium);
+            skip(Duration::from_secs(60));
+            assert_about(clock.now() as i64, 60_000);
+            tokio::task::yield_now().await;
+            epoch_ms() - real
+        });
+        let other = with_own_clocks(async {
+            tokio::task::yield_now().await;
+            epoch_ms() - real
+        });
+        let (skipping, other) = tokio::join!(skipping, other);
+        assert_about(skipping, 60_000);
+        assert_about(other, 0);
+        assert_about(epoch_ms() - real, 0);
+    }
+
+    #[tokio::test]
+    async fn clocks_can_be_restored_or_caught_up_with() {
+        let real = epoch_ms();
+        with_own_clocks(async {
+            skip(Duration::from_millis(30));
+            let page = Skipped::now();
+            skip(Duration::from_secs(60));
+            assert_eq!(page.restore(), 60_000);
+            assert_about(epoch_ms() - real, 30);
+            // The clocks stand still while real time catches up, then go on.
+            catch_up().await;
+            assert_eq!(ahead_us(), 0);
+            assert_about(epoch_ms() - real, 30);
+            assert_eq!(page.restore(), -30, "the page had skipped that much itself");
+        })
+        .await;
     }
 
     #[test]

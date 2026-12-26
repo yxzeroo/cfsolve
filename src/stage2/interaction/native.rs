@@ -12,6 +12,7 @@ use super::{css, ui};
 use crate::embedding_page::page::Layout;
 use crate::engine::Engine;
 use crate::js::{JsObject, JsValue, json};
+use crate::random_id;
 
 /// Settings from the fingerprint's `interaction` section: iframe size, checkbox bounds, and
 /// pointer travel time. May also set the iframe's screen position, overriding the embedding
@@ -99,8 +100,21 @@ impl Measurement {
     }
 }
 
-/// Measures a click on the center of `viewport`'s checkbox at `performance_ms`, and reads the
-/// stylesheets of the iframe's `html`.
+/// The side of the box drawn at the left of the checkbox input, whose rest covers the label.
+const BOX: f64 = 24.0;
+
+/// Where a mouse clicks the checkbox: near the middle of the drawn box.
+fn aim(checkbox: &Rect) -> (f64, f64) {
+    let stray = || random_id::below(11) as f64 - 5.0;
+    let side = BOX.min(checkbox.width).min(checkbox.height);
+    (
+        checkbox.x + side / 2.0 + stray(),
+        checkbox.y + side / 2.0 + stray(),
+    )
+}
+
+/// Measures a click on `viewport`'s checkbox at `performance_ms`, and reads the stylesheets of the
+/// iframe's `html`. A finger lands on the center of the input.
 pub(crate) fn measure(
     viewport: &Viewport,
     html: &str,
@@ -124,8 +138,12 @@ pub(crate) fn measure(
     } = viewport.checkbox;
     // PointerEvent's legacy mouse coordinates are truncated CSS pixels;
     // offset coordinates round relative to the floating point border box.
-    let client_x = (x + width / 2.0).trunc();
-    let client_y = (y + height / 2.0).trunc();
+    let (aimed_x, aimed_y) = if viewport.touch {
+        (x + width / 2.0, y + height / 2.0)
+    } else {
+        aim(&viewport.checkbox)
+    };
+    let (client_x, client_y) = (aimed_x.trunc(), aimed_y.trunc());
     let screen_x = (client_x + viewport.screen_origin_x.unwrap_or(0.0)).trunc();
     let screen_y = (client_y + viewport.screen_origin_y.unwrap_or(0.0)).trunc();
     let input = "[object HTMLInputElement]";
@@ -226,7 +244,7 @@ fn sheets(html: &str, engine: Engine) -> Vec<ui::Sheet> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browser::Browser;
+    use crate::browser::safari_section;
     use crate::js;
 
     const HTML: &str = "<html><head><style>@keyframes move{0%{transform:translateY(2px);opacity:.5}100%{transform:translateY(0);opacity:1}}.x{color:red}</style></head><body></body></html>";
@@ -236,7 +254,7 @@ mod tests {
         let viewport = Viewport {
             screen_origin_x: Some(8.0),
             screen_origin_y: Some(113.875),
-            ..Browser::safari().solve.viewport
+            ..safari_section("/interaction")
         };
         let raw = json!(measure(&viewport, HTML, 123.0, Engine::Chromium));
         assert_eq!(
@@ -274,9 +292,7 @@ mod tests {
             ("screenX".into(), 0.0),
             ("screenY".into(), 0.0),
         ]);
-        let viewport = Browser::safari()
-            .solve
-            .viewport
+        let viewport = safari_section::<Viewport>("/interaction")
             .position_in_embedding_page(&Layout::default(), &window);
         assert_eq!(viewport.screen_origin_x, Some(8.0));
         assert_eq!(viewport.screen_origin_y, Some(88.0));

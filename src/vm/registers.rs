@@ -27,22 +27,28 @@ pub(crate) enum Member {
     KeyIndex,
     Values,
     Tags,
+    /// Register whose reads and writes go through [`Self::Guard`] while one is installed.
+    GuardIndex,
+    /// The installed guard, or `undefined`. The interpreter never installs one.
+    Guard,
 }
 
 impl Member {
     #[must_use]
     pub(crate) fn of(name: &str) -> Option<Self> {
         Some(match name {
-            "h" | "O" | "K" | "L" => Self::Mask,
-            "j" | "m" => Self::Integer,
-            "i" => Self::Pc,
-            "l" => Self::Key,
-            "A" => Self::OtherPc,
-            "v" => Self::OtherKey,
-            "D" => Self::PcIndex,
-            "F" => Self::KeyIndex,
+            "m" | "V" | "T" | "U" => Self::Mask,
+            "P" | "R" => Self::Integer,
+            "v" => Self::Pc,
+            "A" => Self::Key,
+            "$" => Self::OtherPc,
+            "aa" => Self::OtherKey,
+            "G" => Self::PcIndex,
+            "I" => Self::KeyIndex,
             "H" => Self::Values,
-            "J" => Self::Tags,
+            "D" => Self::Tags,
+            "N" => Self::GuardIndex,
+            "C" => Self::Guard,
             _ => return None,
         })
     }

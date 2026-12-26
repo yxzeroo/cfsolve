@@ -39,11 +39,9 @@ fn main() -> Result<()> {
     let mut snapshot = Map::new();
 
     let prepared = Source::try_new(&source)?;
-    // The click stack reads the dispatch cases off the original's own
+    // The click stack reads its calls' positions off the original's own
     // deobfuscation, as the CLI does when it fetches the iframe.
-    let (_, cases) = call_stack::deobfuscate_with_cases(original.clone())?;
-    let loops = call_stack::dispatch_summary(&original, &cases);
-    snapshot.insert("dispatch_loops".into(), record(loops));
+    let (_, original_calls) = call_stack::deobfuscate_with_calls(original.clone())?;
     let analysis = program("response.decoded.txt")?
         .context("no first response")
         .and_then(|program| analysis::analyze(&prepared, &program));
@@ -55,8 +53,8 @@ fn main() -> Result<()> {
             .calls
             .context("the stack probe's calls have an unrecognized shape")
             .and_then(|calls| {
-                let resumed = call_stack::Resumption::WorkerMessage;
-                call_stack::recover_probe(&original, &cases, calls, resumed)
+                let resumed = call_stack::Resumption::Timer;
+                call_stack::recover_probe(&original, &original_calls, calls, resumed)
             })
             .map(|geometry| {
                 json!({
@@ -109,9 +107,9 @@ fn main() -> Result<()> {
             let diagnostics = &plan.diagnostics;
             let frames = call_stack::recover(
                 &original,
-                &cases,
+                &original_calls,
                 diagnostics.construct,
-                diagnostics.callback_arity,
+                diagnostics.guarded,
             );
             snapshot.insert("callback_frames".into(), record(frames));
             if let Ok(options) = read("options.json") {

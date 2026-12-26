@@ -6,8 +6,8 @@ use std::ops::{Bound, Range, RangeBounds};
 
 use anyhow::{Context, Result};
 
+use super::fold::POOL_CELL;
 use super::query::Store;
-use crate::candidates;
 use crate::vm::{Constant, Effect, Hidden, Listing, Term};
 
 /// A listing with cached lookups for analysis. Builds inexpensive indexes immediately, and the
@@ -80,8 +80,19 @@ impl<'listing> Index<'listing> {
         &self.strings
     }
 
-    /// The longest string constant by UTF-16 length, the last on ties, and its load position.
+    /// The program's string pool and its load position: the string stored in [`POOL_CELL`], or
+    /// the longest string constant by UTF-16 length, the last on ties.
     pub(crate) fn pool(&self) -> Result<(u32, &'listing str)> {
+        let stored = self.effects_in(..).find_map(|(pc, effect)| match effect {
+            Effect::SetCell(POOL_CELL, Term::Reg(register)) => {
+                let at = self.assigning_before(pc, *register)?;
+                Some((at, *self.strings.get(&at)?))
+            }
+            _ => None,
+        });
+        if let Some(pool) = stored {
+            return Ok(pool);
+        }
         self.strings
             .iter()
             .max_by_key(|(_, text)| text.encode_utf16().count())
@@ -160,22 +171,6 @@ impl<'listing> Index<'listing> {
     pub(crate) fn function_at(&self, pc: u32) -> Range<u32> {
         let start = self.entry_at_or_before(pc).unwrap_or(0);
         start..self.entry_after(pc).unwrap_or(u32::MAX)
-    }
-
-    /// The declared parameter count of the function at `entry`, from the closures creating it.
-    #[must_use]
-    pub(crate) fn arity(&self, entry: u32) -> Option<usize> {
-        let mut arities = BTreeSet::new();
-        for effect in self.effects() {
-            effect.visit_terms(&mut |term| {
-                if let Term::Closure { pc, arity, .. } = term
-                    && *pc == entry
-                {
-                    arities.insert(usize::from(*arity));
-                }
-            });
-        }
-        candidates::exactly_one(arities, "declared arity").ok()
     }
 
     /// Closure entries created in the range, in pc order, with duplicates from multiple paths.

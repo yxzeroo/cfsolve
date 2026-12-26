@@ -10,23 +10,31 @@
 //! program counter under two dispatch keys stops disassembly, because a listing stores one
 //! instruction per counter.
 
+mod calls;
 mod convert;
 pub(crate) mod dataflow;
 mod disassemble;
 mod dispatch;
 mod encoded_strings;
 mod extract;
+mod instructions;
 mod interpret;
+mod layout;
 mod machine;
+mod numbered_fields;
 mod output;
 mod packed_names;
 mod registers;
 mod session;
 mod value;
 
+pub(crate) use calls::{Entered, HandlerCalls, handler_calls};
 pub use disassemble::catch_frame;
-pub(crate) use extract::{calls_runner, runner_name};
+pub(crate) use extract::{Handler, calls_runner, runner_name};
+pub use instructions::Instructions;
+pub(crate) use interpret::decode_text;
 pub use machine::{Definition, Machine};
+pub(crate) use numbered_fields::{field_name, is_field_name};
 pub use output::{
     Cause, Constant, Effect, Exit, Failure, Hidden, Instruction, Listing, Path, Position, Term,
 };

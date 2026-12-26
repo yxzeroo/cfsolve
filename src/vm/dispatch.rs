@@ -3,21 +3,19 @@
 //! Decoding varies by build. The current build mixes a hash of the program position into each
 //! opcode, so a table indexed by dispatch key and byte is insufficient.
 //!
-//! The loop tries an inline fast path for common instructions, then falls back to decoding. Skip
-//! the fast path and execute only the fallback statements. These advance the program counter,
-//! produce the switch value as the opcode, and store the next dispatch key in its register.
+//! The loop decodes the opcode, tries an inline fast path for common instructions, then calls the
+//! opcode's handler. Skip the fast path and execute only the decoding statements. These advance
+//! the program counter, produce the opcode, and store the next dispatch key in its register.
 
 use std::{ptr, slice};
 
 use anyhow::{Context, Result, bail};
 use oxc::ast::ast::{Expression, Function, Statement, VariableDeclaration};
-use oxc::syntax::operator::BinaryOperator;
 
-use super::extract::{Argument, DispatchLoop};
+use super::extract::{self, Argument, DispatchLoop};
 use super::interpret::{self, Routine};
 use super::session::Session;
 use super::value::Value;
-use crate::js::ast::Script;
 
 /// The opcode decoder extracted from the dispatch loop.
 pub(crate) struct Dispatch<'a> {
@@ -34,7 +32,7 @@ pub(crate) struct Decoder<'a> {
     /// The loop's local declarations, run without their initializers.
     pub(crate) declarations: Vec<&'a VariableDeclaration<'a>>,
     pub(crate) decoding: &'a [Statement<'a>],
-    /// The switch discriminant, a local holding the opcode.
+    /// The handler table's index, a local holding the opcode.
     pub(crate) opcode: &'a Expression<'a>,
 }
 
@@ -60,45 +58,29 @@ pub(crate) struct Decoded {
 }
 
 impl<'a> Dispatch<'a> {
-    pub(crate) fn from_loop(script: Script<'a>, dispatch: &DispatchLoop<'a>) -> Result<Self> {
+    pub(crate) fn from_loop(dispatch: &DispatchLoop<'a>) -> Result<Self> {
         let function = dispatch.function;
         let body = function
             .body
             .as_deref()
             .context("the dispatch loop function has no body")?;
-        let looping = body
-            .statements
-            .iter()
-            .find_map(|statement| match statement {
-                Statement::WhileStatement(looping) => Some(looping),
-                _ => None,
-            })
-            .context("the dispatch loop function has no loop")?;
-        let statements = block_statements(&looping.body);
-        let (at, switch) = statements
-            .iter()
-            .enumerate()
-            .find_map(|(at, statement)| match statement {
-                Statement::SwitchStatement(switch) => Some((at, switch)),
-                _ => None,
-            })
-            .context("the dispatch loop has no switch")?;
-        let opcode = &switch.discriminant;
-        let Expression::Identifier(opcode_name) = opcode else {
-            bail!("the dispatch switch is not on a local");
+        let dispatched =
+            extract::dispatched(function).context("the dispatch loop calls no handler")?;
+        let opcode = dispatched.opcode;
+        let Expression::Identifier(_) = opcode else {
+            bail!("the dispatch loop's opcode is not a local");
         };
-        let prefix = &statements[..at];
-        // Match `<opcode> = <fast path>; if (<opcode> < 0) { <decoding> }`.
-        let is_opcode = |expression: &Expression<'a>| {
-            matches!(expression, Expression::Identifier(name)
-                if script.binding(name) == script.binding(opcode_name))
-        };
-        let decoding = match prefix.last() {
-            Some(Statement::IfStatement(branch))
-                if branch.alternate.is_none() && is_negative(&branch.test, is_opcode) =>
+        let prefix = dispatched.before;
+        // The fast path is the last statement before the handler call:
+        // `if (<common opcode> && (<opcode> = <fast path>, <opcode> < 0)) continue;`, or a switch
+        // with `<opcode> = <fast path>; if (<opcode> < 0) continue;` for the common opcodes.
+        let decoding = match prefix.split_last() {
+            Some((Statement::IfStatement(branch), decoding))
+                if branch.alternate.is_none() && continues(&branch.consequent) =>
             {
-                block_statements(&branch.consequent)
+                decoding
             }
+            Some((Statement::SwitchStatement(_), decoding)) => decoding,
             _ => prefix,
         };
         // Keep the loop local declarations, without their initializers.
@@ -146,22 +128,18 @@ impl<'a> Dispatch<'a> {
     }
 }
 
+/// Whether `statement` only continues the loop.
+fn continues(statement: &Statement<'_>) -> bool {
+    matches!(
+        block_statements(statement),
+        [Statement::ContinueStatement(_)]
+    )
+}
+
 /// The statements of a block, or `statement` alone.
 fn block_statements<'b, 'a>(statement: &'b Statement<'a>) -> &'b [Statement<'a>] {
     match statement {
         Statement::BlockStatement(block) => &block.body,
         statement => slice::from_ref(statement),
-    }
-}
-
-/// Matches `<opcode> < 0` or `0 > <opcode>`.
-fn is_negative<'a>(test: &Expression<'a>, is_opcode: impl Fn(&Expression<'a>) -> bool) -> bool {
-    let Expression::BinaryExpression(test) = test.without_parentheses() else {
-        return false;
-    };
-    match test.operator {
-        BinaryOperator::LessThan => is_opcode(&test.left) && test.right.is_number_0(),
-        BinaryOperator::GreaterThan => test.left.is_number_0() && is_opcode(&test.right),
-        _ => false,
     }
 }

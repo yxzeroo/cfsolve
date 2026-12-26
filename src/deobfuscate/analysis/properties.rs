@@ -69,7 +69,7 @@ impl<'a> Properties<'a> {
 
     /// Returns the uses merged over every binding with the same copy-chain root as `id`.
     pub(crate) fn get(&self, id: Id, analysis: &Analysis<'_>) -> Option<&Uses<'a>> {
-        self.uses.get(&analysis.bindings.root(&id))
+        self.uses.get(&analysis.bindings().root(&id))
     }
 
     /// Checks that `id.key` has exactly one definition and no untracked observation can change
@@ -110,7 +110,7 @@ struct Collect<'b, 'a> {
 
 impl<'a> Collect<'_, 'a> {
     fn uses(&mut self, id: Id) -> &mut Uses<'a> {
-        let root = self.analysis.bindings.root(&id);
+        let root = self.analysis.bindings().root(&id);
         self.properties.uses.entry(root).or_default()
     }
 
@@ -122,7 +122,7 @@ impl<'a> Collect<'_, 'a> {
         }
         self.analysis
             .expression_id(value)
-            .is_some_and(|source| self.analysis.bindings.copy_source(&id) == Some(&source))
+            .is_some_and(|source| self.analysis.bindings().copy_source(&id) == Some(source))
     }
 
     fn object(&mut self, id: Id, object: &ObjectExpression<'a>) {

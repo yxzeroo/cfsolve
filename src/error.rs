@@ -130,6 +130,18 @@ impl fmt::Display for Refused {
 
 impl StdError for Refused {}
 
+/// Ends an attempt that another one, from the beginning, will probably do better than.
+#[derive(Debug)]
+pub(crate) struct StartOver(pub &'static str);
+
+impl fmt::Display for StartOver {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl StdError for StartOver {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

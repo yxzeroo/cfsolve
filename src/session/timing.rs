@@ -4,9 +4,10 @@
 //! [`Instant`] durations for resource timing, and the iframe's performance clock for input and
 //! proof (see [`crate::performance_clock`]).
 
+use std::future::{self, Future};
+use std::pin::Pin;
+use std::task::Poll;
 use std::time::{Duration, Instant};
-
-use tokio::time;
 
 use crate::performance_clock;
 use crate::resource_timing::LoadTiming;
@@ -57,11 +58,31 @@ impl Timer {
     }
 }
 
-/// Waits until `at_ms` in epoch milliseconds, returning immediately if that time has passed.
-pub(crate) async fn sleep_until(at_ms: i64) {
+/// Runs `futures` together and returns their results in order.
+pub(super) async fn join_all<F: Future + Unpin>(mut futures: Vec<F>) -> Vec<F::Output> {
+    let mut results: Vec<Option<F::Output>> = futures.iter().map(|_| None).collect();
+    future::poll_fn(|context| {
+        for (future, result) in futures.iter_mut().zip(&mut results) {
+            if result.is_none()
+                && let Poll::Ready(output) = Pin::new(future).poll(context)
+            {
+                *result = Some(output);
+            }
+        }
+        if results.iter().all(Option::is_some) {
+            Poll::Ready(results.drain(..).flatten().collect())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+/// Moves the clocks on to `at_ms` in epoch milliseconds, unless that time has passed.
+pub(crate) fn skip_until(at_ms: i64) {
     let wait = at_ms - performance_clock::epoch_ms();
     if wait > 0 {
-        time::sleep(Duration::from_millis(wait as u64)).await;
+        performance_clock::skip(Duration::from_millis(wait as u64));
     }
 }
 

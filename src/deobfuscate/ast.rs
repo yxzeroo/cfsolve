@@ -152,7 +152,7 @@ struct Functions<'b, 'a> {
 
 impl<'a> Functions<'_, 'a> {
     fn insert(&mut self, id: Id, function: &Function<'a>) {
-        if self.analysis.bindings.is_written_once(&id) && (self.accept)(function) {
+        if self.analysis.bindings().is_written_once(&id) && (self.accept)(function) {
             self.found.insert(id, self.analysis.save(function));
         }
     }

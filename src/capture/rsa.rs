@@ -11,10 +11,9 @@ use std::sync::LazyLock;
 use anyhow::{Context, Result, ensure};
 use num_bigint::BigUint;
 use regex::Regex;
-use serde_json::Value;
 
 use crate::candidates;
-use crate::challenge::codec::{self, Envelope, KEY_LENGTH, PUBLIC_EXPONENT, SEED_LENGTH};
+use crate::challenge::codec::{self, Envelope, PUBLIC_EXPONENT, SEED_LENGTH};
 use crate::deobfuscate::{self, Encoded};
 
 /// Matches a `BigInt` call with a hexadecimal literal, capturing its quotes and digits. The
@@ -23,8 +22,12 @@ static MODULUS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"BigInt\((["'`])0x([0-9a-fA-F]+)(["'`])\)"#).expect("a fixed pattern")
 });
 
-/// A 1024-bit RSA keypair with `e = 65537` and the modulus's top bit set. Every seed starts
-/// with byte 2, so it is smaller than the modulus.
+/// Every build fixes a seed's first byte to a marker below this, such as 2 or 3, to keep the seed
+/// smaller than the modulus.
+const MARKER_LIMIT: u8 = 16;
+
+/// A 1024-bit RSA keypair with `e = 65537` and the modulus's top bit set, so it is larger than
+/// any seed.
 pub(super) struct ProxyKey {
     pub(super) modulus: BigUint,
     private: BigUint,
@@ -32,8 +35,8 @@ pub(super) struct ProxyKey {
 
 /// A rewrapped body and the values decrypted for logging.
 pub(super) struct Rewrapped {
-    /// The body to forward upstream, encoded with the session's alphabet.
-    pub(super) body: String,
+    /// The body to forward upstream.
+    pub(super) body: Vec<u8>,
     pub(super) seed: [u8; SEED_LENGTH],
     pub(super) padding: u8,
 }
@@ -56,22 +59,14 @@ impl ProxyKey {
         }
     }
 
-    /// Rewraps the seed in `body` with `real`, keeping the padding byte and frame. Rejects seeds
-    /// that `real` cannot wrap without loss, and, once extraction has found the build's seed
-    /// marker, seeds that do not start with it.
-    pub(super) fn rewrap(
-        &self,
-        body: &str,
-        alphabet: &str,
-        real: &BigUint,
-        seed_marker: Option<u8>,
-    ) -> Result<Rewrapped> {
-        let engine = codec::engine(alphabet)?;
-        let envelope = Envelope::decode(body, &engine)?;
+    /// Rewraps the seed in `body` with `real`, keeping the padding byte and frame. Rejects bodies
+    /// encrypted under other keys, whose seeds rarely start with a marker, and seeds that `real`
+    /// cannot wrap without loss.
+    pub(super) fn rewrap(&self, body: &[u8], real: &BigUint) -> Result<Rewrapped> {
+        let envelope = Envelope::decode(body)?;
         let seed = codec::rsa(&envelope.wrapped_seed, &self.private, &self.modulus);
-        let marked = seed_marker.is_none_or(|marker| seed[0] == marker);
         ensure!(
-            marked && BigUint::from_bytes_be(&seed) < *real,
+            seed[0] < MARKER_LIMIT && BigUint::from_bytes_be(&seed) < *real,
             "the unwrapped seed starts {:02x?}: refusing to forward it",
             &seed[..8]
         );
@@ -81,22 +76,10 @@ impl ProxyKey {
             ..envelope
         };
         Ok(Rewrapped {
-            body: rewrapped.encode(&engine),
+            body: rewrapped.bytes(),
             seed,
             padding,
         })
-    }
-
-    /// Decrypts a body's payload with the session's alphabet and key-transform secret.
-    pub(super) fn read_payload(
-        &self,
-        body: &str,
-        alphabet: &str,
-        secret: &[u8; KEY_LENGTH],
-    ) -> Result<Value> {
-        let envelope = Envelope::decode(body, &codec::engine(alphabet)?)?;
-        let seed = codec::rsa(&envelope.wrapped_seed, &self.private, &self.modulus);
-        envelope.payload(&seed, secret)
     }
 }
 
@@ -206,14 +189,9 @@ fn is_prime(candidate: &BigUint) -> Result<bool> {
 mod tests {
     use std::sync::OnceLock;
 
-    use serde_json::json;
-
     use super::*;
-    use crate::challenge::codec::Codec;
-    use crate::js::JsObject;
+    use crate::challenge::codec::{Codec, KEY_LENGTH};
 
-    /// A permuted alphabet, to check that encoding respects the session's character order.
-    const ALPHABET: &str = "NOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLM";
     const SECRET: [u8; KEY_LENGTH] = *b"0123456789abcdef";
 
     /// Generates proxy, real, and unrelated keypairs once because prime generation is the
@@ -223,10 +201,9 @@ mod tests {
         KEYS.get_or_init(|| std::array::from_fn(|_| ProxyKey::generate().unwrap()))
     }
 
-    fn encode(modulus: &BigUint, payload: &Value, seed: [u8; SEED_LENGTH]) -> String {
-        let payload: JsObject = serde_json::from_value(payload.clone()).unwrap();
-        let codec = Codec::try_new(ALPHABET, modulus.clone(), SECRET, 2).unwrap();
-        codec.encode(&payload, seed)
+    fn encode(modulus: &BigUint, message: &[u8], seed: [u8; SEED_LENGTH]) -> Vec<u8> {
+        let codec = Codec::try_new(modulus.clone(), SECRET, 2).unwrap();
+        codec.encode(message, seed)
     }
 
     /// A page with a narrow decoy literal before the modulus literal.
@@ -246,46 +223,33 @@ mod tests {
 
     #[test]
     fn rewrap_rejects_garbage() {
-        let [proxy, real, other] = keys();
-        let other_body = encode(&other.modulus, &json!({"a": 1}), [3; SEED_LENGTH]);
-        let body = encode(&proxy.modulus, &json!({"a": 1}), [3; SEED_LENGTH]);
+        let [proxy, real, _] = keys();
+        let body = encode(&proxy.modulus, b"a", [3; SEED_LENGTH]);
         // The encoder's seeds start with 2, so a modulus starting with 1 cannot wrap them.
         let narrow = BigUint::from(1u8) << (SEED_LENGTH * 8 - 8);
-        let rewrap = |body, real, marker| proxy.rewrap(body, ALPHABET, real, marker).is_ok();
-        assert!(!rewrap("!!!", &real.modulus, None));
-        assert!(
-            !rewrap(&other_body, &real.modulus, Some(2)),
-            "opens under another key"
-        );
-        assert!(rewrap(&body, &real.modulus, Some(2)));
-        assert!(
-            !rewrap(&body, &real.modulus, Some(3)),
-            "lacks the build's marker"
-        );
-        assert!(
-            !rewrap(&body, &narrow, None),
-            "cannot be rewrapped without loss"
-        );
+        let rewrap = |body: &[u8], real| proxy.rewrap(body, real).is_ok();
+        assert!(!rewrap(b"!!!", &real.modulus));
+        assert!(rewrap(&body, &real.modulus));
+        assert!(!rewrap(&body, &narrow), "cannot be rewrapped without loss");
+        // A seed without a marker, as when the body opens under another key.
+        let unmarked = codec::wrap_seed(&[0x7f; SEED_LENGTH], &proxy.modulus);
+        let mut foreign = body;
+        foreign[..SEED_LENGTH].copy_from_slice(&unmarked);
+        assert!(!rewrap(&foreign, &real.modulus));
     }
 
     /// Rewrapping matches the session encoder's output for the same seed, padding, and frame, and
-    /// both raw and DEFLATE-compressed payloads read back.
+    /// both raw and DEFLATE-compressed messages read back.
     #[test]
     fn rewrap_matches_encoding_under_the_real_modulus() {
         let [proxy, real, _] = keys();
-        let payloads = [
-            json!({"1": {"a": [1, 2, {"b": "x"}]}, "counter": 39}),
-            json!({"1": {"a": "x".repeat(500)}, "2": [1, 2, 3]}),
-        ];
-        for payload in payloads {
-            let body = encode(&proxy.modulus, &payload, [11; SEED_LENGTH]);
-            let rewrapped = proxy.rewrap(&body, ALPHABET, &real.modulus, None).unwrap();
-            assert_eq!(
-                rewrapped.body,
-                encode(&real.modulus, &payload, rewrapped.seed)
-            );
-            let read = proxy.read_payload(&body, ALPHABET, &SECRET).unwrap();
-            assert_eq!(read, payload);
+        for message in [&b"\x01\0\0 short"[..], &[b'x'; 500]] {
+            let body = encode(&proxy.modulus, message, [11; SEED_LENGTH]);
+            let rewrapped = proxy.rewrap(&body, &real.modulus).unwrap();
+            let expected = encode(&real.modulus, message, rewrapped.seed);
+            assert_eq!(rewrapped.body, expected);
+            let envelope = Envelope::decode(&body).unwrap();
+            assert_eq!(envelope.open(&rewrapped.seed, &SECRET).unwrap(), message);
         }
     }
 

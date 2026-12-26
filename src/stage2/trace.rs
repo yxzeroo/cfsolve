@@ -59,7 +59,7 @@ impl Trace {
         let script = source.script();
         let mut structure = Structure {
             script,
-            runner: vm::runner_name(script)?,
+            runner: Runner::installed(script)?,
             replacements: BTreeSet::new(),
             pushes: BTreeSet::new(),
             initializers: BTreeSet::new(),
@@ -127,21 +127,62 @@ fn call<'b, 'a>(statement: &'b Statement<'a>) -> Option<&'b CallExpression<'a>> 
 }
 
 /// Returns the program passed to a call of the program runner `runner`.
-fn run_program<'b, 'a>(call: &'b CallExpression<'a>, runner: &str) -> Option<&'b Expression<'a>> {
-    if !vm::calls_runner(call, runner) {
+fn run_program<'b, 'a>(
+    call: &'b CallExpression<'a>,
+    runner: &Runner<'a>,
+) -> Option<&'b Expression<'a>> {
+    let aliased = || {
+        let Expression::Identifier(callee) = call.callee.without_parentheses() else {
+            return false;
+        };
+        runner.aliases.contains(&runner.script.binding(callee))
+    };
+    if !(vm::calls_runner(call, &runner.name) || aliased()) {
         return None;
     }
     Some(ast::argument_expression(call.arguments.first()?))
 }
 
+/// The installed program runner.
+struct Runner<'a> {
+    script: Script<'a>,
+    /// The name it is installed under.
+    name: String,
+    /// Variables assigned the runner as it is installed: `run = o.<name> = ...`.
+    aliases: BTreeSet<Binding<'a>>,
+}
+
+impl<'a> Runner<'a> {
+    fn installed(script: Script<'a>) -> Option<Self> {
+        let name = vm::runner_name(script)?;
+        let mut aliases = BTreeSet::new();
+        for node in script.nodes.iter() {
+            let AstKind::AssignmentExpression(outer) = node.kind() else {
+                continue;
+            };
+            if let AssignmentTarget::AssignmentTargetIdentifier(alias) = &outer.left
+                && let Expression::AssignmentExpression(inner) = outer.right.without_parentheses()
+                && assigned_member(&inner.left).and_then(ast::member_str) == Some(&*name)
+            {
+                aliases.insert(script.binding(alias));
+            }
+        }
+        Some(Self {
+            script,
+            name,
+            aliases,
+        })
+    }
+}
+
 /// Checks for calls running a literal program in this function's own body, as used by the
 /// iframe initializer. Skips nested functions.
-struct Calls<'runner> {
-    runner: &'runner str,
+struct Calls<'runner, 'a> {
+    runner: &'runner Runner<'a>,
     literal_program: bool,
 }
 
-impl<'a> Visit<'a> for Calls<'_> {
+impl<'a> Visit<'a> for Calls<'_, 'a> {
     fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
 
     fn visit_object_property(&mut self, property: &ObjectProperty<'a>) {
@@ -217,8 +258,7 @@ struct RootSite<'a> {
 /// Script components used to recover the trace.
 struct Structure<'a> {
     script: Script<'a>,
-    /// The name the program runner is installed under.
-    runner: String,
+    runner: Runner<'a>,
     replacements: BTreeSet<ArrayHelper<'a>>,
     pushes: BTreeSet<ArrayHelper<'a>>,
     /// Functions that run a literal program (see [`Calls`]).
@@ -300,7 +340,11 @@ mod tests {
                 window.pushTrace(value);
             }
         };
-        window.vlJM8 = function(p) { return run(new M(p), 0, 1, []); };
+        (function () {
+            class M {}
+            function run(machine, pc, key, cells) {}
+            window.vlJM8 = function(p) { return run(new M(p), 0, 1, []); };
+        })();
         function start() { window.vlJM8("initial", window); }
         function ready() { window.replaceTrace("fresh-root"); start(); }
         function response(body) {
@@ -314,6 +358,17 @@ mod tests {
     /// The trace of a script defining `helpers` and [`ENTRIES`].
     fn recover(helpers: &str) -> Trace {
         Trace::recover(&Source::try_new(&format!("{helpers}{ENTRIES}")).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn follows_the_runner_through_a_variable() {
+        let aliased = ENTRIES
+            .replacen("(function () {", "var go; (function () {", 1)
+            .replacen("window.vlJM8 = ", "go = window.vlJM8 = ", 1)
+            .replace(" vlJM8(", " go(");
+        assert_ne!(aliased, ENTRIES, "the entries install the runner");
+        let trace = Trace::recover(&Source::try_new(&aliased).unwrap()).unwrap();
+        assert_eq!(trace.returned_root, "fresh-response");
     }
 
     #[test]

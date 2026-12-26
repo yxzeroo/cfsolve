@@ -5,9 +5,8 @@
 //! order.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::ops::RangeInclusive;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::candidates;
 use crate::js::JsValue;
@@ -15,16 +14,9 @@ use crate::listing::{self, Index, query};
 use crate::stage2::records::WriteOrder;
 use crate::vm::{self, Constant, Effect, Listing, Position, Term};
 
-/// Maximum gap between consecutive dispatcher comparisons. Observed comparisons are a few dozen
-/// instructions apart; unrelated hidden branches are thousands apart.
-const DISPATCHER_GAP: u32 = 512;
 /// A dispatcher compares more states than this; observed programs run 38 or 39 probes, three
 /// states each.
 const DISPATCHER_STATES: usize = 20;
-/// Dispatcher boundary padding before the first and after the last comparison. Probe-state
-/// walks must not enter this code.
-const DISPATCHER_BEFORE: u32 = 200;
-const DISPATCHER_AFTER: u32 = 40;
 /// Longer strings are program data rather than names or API strings.
 const FEATURE_LENGTH: usize = 2048;
 
@@ -64,20 +56,12 @@ struct State<'program> {
 pub(super) fn discover(index: &Index<'_>, pool: &str) -> Result<ProbeDiscovery> {
     let listing = index.listing();
     let strings = index.strings();
-    let mut compares: Vec<u32> = listing.hidden.iter().map(|hidden| hidden.compare).collect();
-    compares.sort_unstable();
-    compares.dedup();
-    let group = compares
-        .chunk_by(|previous, next| next - previous <= DISPATCHER_GAP)
-        .max_by_key(|group| group.len())
-        .context("no state dispatcher")?;
-    ensure!(group.len() > DISPATCHER_STATES, "no probe dispatcher found");
-    let dispatcher =
-        group[0].saturating_sub(DISPATCHER_BEFORE)..=group[group.len() - 1] + DISPATCHER_AFTER;
+    let dispatcher = dispatcher(index)?;
+    let start = *dispatcher.first().expect("a dispatcher has comparisons");
     let states: BTreeMap<&str, u32> = listing
         .hidden
         .iter()
-        .filter(|hidden| group.binary_search(&hidden.compare).is_ok())
+        .filter(|hidden| dispatcher.contains(&hidden.compare))
         .map(|hidden| (hidden.string.as_str(), hidden.target.pc))
         .collect();
     let mut graph = BTreeMap::new();
@@ -103,24 +87,12 @@ pub(super) fn discover(index: &Index<'_>, pool: &str) -> Result<ProbeDiscovery> 
     for (position, phases) in phase_triples.iter().enumerate() {
         let index_one = position + 1;
         let created = &graph[phases[0]].code;
-        let values = descriptors(listing, strings, created, *dispatcher.start(), pool)?;
-        let (input_position, input): (usize, JsValue) = values
-            .iter()
-            .enumerate()
-            .find_map(|(position, text)| {
-                serde_json::from_str(text)
-                    .ok()
-                    .map(|input| (position, input))
-            })
-            .with_context(|| format!("probe {index_one} has no input"))?;
-        // The token is the longest other descriptor: the record's opaque value, beside its
-        // field names and its JSON input. Its version markers change between builds.
-        let token = values
-            .iter()
-            .enumerate()
-            .filter_map(|(position, text)| (position != input_position).then_some(text))
-            .max_by_key(|text| text.len())
-            .with_context(|| format!("probe {index_one} has no token: {values:?}"))?;
+        let values = descriptors(listing, created, start, pool);
+        let [token, input] = &values[..] else {
+            bail!("probe {index_one} has no token and input: {values:?}");
+        };
+        // The input is opaque text. Some builds write it as JSON, which the program parses.
+        let input = serde_json::from_str(input).unwrap_or_else(|_| JsValue::String(input.clone()));
         let body = &listing.instructions[&states[phases[1]]];
         let function = body
             .effects()
@@ -155,6 +127,48 @@ pub(super) fn discover(index: &Index<'_>, pool: &str) -> Result<ProbeDiscovery> 
     })
 }
 
+/// Finds the comparisons that select a probe state, all in one function, with the instructions
+/// that only lead from one to the next. Walks of a state's code must not enter them.
+fn dispatcher(index: &Index<'_>) -> Result<BTreeSet<u32>> {
+    let listing = index.listing();
+    let mut groups: BTreeMap<Option<u32>, BTreeSet<u32>> = BTreeMap::new();
+    for hidden in &listing.hidden {
+        groups
+            .entry(index.entry_at_or_before(hidden.compare))
+            .or_default()
+            .insert(hidden.compare);
+    }
+    let compares = groups
+        .into_values()
+        .max_by_key(BTreeSet::len)
+        .context("no state dispatcher")?;
+    ensure!(
+        compares.len() > DISPATCHER_STATES,
+        "no probe dispatcher found"
+    );
+    let mut dispatcher = compares.clone();
+    for compare in &compares {
+        for exit in listing.instructions[compare].exits() {
+            let mut between = Vec::new();
+            let mut pc = exit;
+            while !compares.contains(&pc)
+                && let Some(instruction) = listing.instructions.get(&pc)
+                && let [path] = &instruction.paths[..]
+                && path.effects.is_empty()
+                && let Some(next) = path.exit.continues_at()
+                && !between.contains(&pc)
+            {
+                between.push(pc);
+                pc = next.pc;
+            }
+            if compares.contains(&pc) {
+                dispatcher.extend(between);
+            }
+        }
+    }
+    Ok(dispatcher)
+}
+
 /// Follows states from the empty initial state. Each transition must select one state with code
 /// until the chain ends.
 fn chain<'a>(graph: &BTreeMap<&'a str, State<'a>>) -> Result<Vec<&'a str>> {
@@ -177,40 +191,24 @@ fn chain<'a>(graph: &BTreeMap<&'a str, State<'a>>) -> Result<Vec<&'a str>> {
         }
         state = candidates::exactly_one(next, &format!("next probe state after {state:?}"))?;
     }
+    // Newer builds assemble the payload in a state of its own, after the last probe's.
     ensure!(
-        chain.len() % 3 == 0,
+        chain.len() % 3 <= 1,
         "incomplete probe chain: {} states",
         chain.len()
     );
     Ok(chain)
 }
 
-/// Collects decoded descriptors loaded by the record-creation state, followed by those loaded
-/// before the dispatcher. Uses earlier register values only when the state does not overwrite
-/// them.
+/// The strings the record-creation state passes to the program's decoder, in order: the record's
+/// token, then its input. A register the state does not write holds the last string loaded into
+/// it before the dispatcher.
 fn descriptors(
     listing: &Listing,
-    strings: &BTreeMap<u32, &str>,
     created: &BTreeSet<u32>,
     dispatcher_start: u32,
     pool: &str,
-) -> Result<Vec<String>> {
-    let mut values: Vec<String> = created
-        .iter()
-        .filter_map(|pc| listing::decode_string(strings.get(pc)?, pool).ok())
-        .collect();
-    let effects: Vec<&Effect> = created
-        .iter()
-        .filter_map(|pc| listing.instructions.get(pc))
-        .flat_map(|instruction| instruction.effects())
-        .collect();
-    let assigned: BTreeSet<u8> = effects
-        .iter()
-        .filter_map(|effect| match effect {
-            Effect::Set(register, _) => Some(*register),
-            _ => None,
-        })
-        .collect();
+) -> Vec<String> {
     // The last string constant loaded into `register` before the dispatcher.
     let loaded = |register: u8| {
         listing
@@ -225,16 +223,32 @@ fn descriptors(
                 _ => None,
             })
     };
-    for effect in effects {
-        if let Some((_, arguments)) = effect.call()
-            && let Some(Term::Reg(register)) = arguments.first()
-            && !assigned.contains(register)
-            && let Some(descriptor) = loaded(*register)
-        {
-            values.push(listing::decode_string(descriptor, pool)?);
+    let mut values = Vec::new();
+    // Strings in the registers the state has written, or `None` for other values.
+    let mut written: HashMap<u8, Option<&String>> = HashMap::new();
+    for instruction in created.iter().filter_map(|pc| listing.instructions.get(pc)) {
+        let mut decoded = None;
+        for effect in instruction.effects() {
+            if let Some((_, [Term::Reg(register), _])) = effect.call()
+                && let Some(descriptor) = match written.get(register) {
+                    Some(written) => *written,
+                    None => loaded(*register),
+                }
+            {
+                // Each of the instruction's paths makes the call.
+                decoded = listing::decode_string(descriptor, pool).ok().or(decoded);
+            }
+            if let Effect::Set(register, value) = effect {
+                let text = match value {
+                    Term::Const(Constant::String(text)) => Some(text),
+                    _ => None,
+                };
+                written.insert(*register, text);
+            }
         }
+        values.extend(decoded);
     }
-    Ok(values)
+    values
 }
 
 /// Collects strings in program-counter and effect order, plus stored names. Includes closures,
@@ -243,7 +257,7 @@ fn descriptors(
 fn collection_strings(
     index: &Index<'_>,
     entry: u32,
-    dispatcher: &RangeInclusive<u32>,
+    dispatcher: &BTreeSet<u32>,
 ) -> (Vec<String>, BTreeSet<String>) {
     let mut strings: BTreeMap<u32, Vec<String>> = BTreeMap::new();
     let mut outputs = BTreeSet::new();
@@ -415,7 +429,7 @@ fn pending_cell(probes: &[Writes]) -> Option<u32> {
 /// Follows the collection function at `entry` in execution order. Visits the synchronous body
 /// and its branches first, entering functions called at their creation sites. Then visits
 /// created callbacks in creation order. Treats exception handlers as callbacks.
-fn trace_writes(index: &Index<'_>, entry: u32, dispatcher: &RangeInclusive<u32>) -> Writes {
+fn trace_writes(index: &Index<'_>, entry: u32, dispatcher: &BTreeSet<u32>) -> Writes {
     let mut stores: HashMap<u32, Vec<&query::Store>> = HashMap::new();
     for store in index.stores() {
         stores.entry(store.pc).or_default().push(store);

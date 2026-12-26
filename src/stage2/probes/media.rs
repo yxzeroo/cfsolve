@@ -3,6 +3,7 @@
 //! observations.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 
 use anyhow::{Context, Result, ensure};
 use percent_encoding::percent_decode_str;
@@ -11,10 +12,10 @@ use serde::{Deserialize, Serialize};
 use crate::js::{self, ErrorValue, JsObject, JsValue, json};
 use crate::stage2::analysis::recognize::ProbeView;
 use crate::stage2::reference::{
-    MEDIA_CANDIDATE, MEDIA_CANDIDATE_TIME, MEDIA_CANDIDATES, MEDIA_CHANNEL_ERROR, MEDIA_CODECS,
-    MEDIA_DATA_CHANNEL, MEDIA_ELAPSED, MEDIA_FIRST_CANDIDATE, MEDIA_ICE_STATE, MEDIA_PRIOR_COUNT,
-    MEDIA_REUSED, MEDIA_SDP, MEDIA_SEED_GATHER_ERROR, MEDIA_SEED_OFFER_ERROR, MEDIA_STATE,
-    MEDIA_SUPPORT, MEDIA_UNAVAILABLE,
+    MEDIA_ASPECT_RATIO, MEDIA_CANDIDATE, MEDIA_CANDIDATE_TIME, MEDIA_CANDIDATES,
+    MEDIA_CHANNEL_ERROR, MEDIA_CODECS, MEDIA_CONNECTED, MEDIA_DATA_CHANNEL, MEDIA_ELAPSED,
+    MEDIA_FIRST_CANDIDATE, MEDIA_ICE_STATE, MEDIA_PRIOR_COUNT, MEDIA_REUSED, MEDIA_SDP,
+    MEDIA_SEED_GATHER_ERROR, MEDIA_SEED_OFFER_ERROR, MEDIA_STATE, MEDIA_SUPPORT, MEDIA_UNAVAILABLE,
 };
 
 /// Length of V8's error message for `String.fromCodePoint(-1)`: "Invalid code point -1". When
@@ -67,6 +68,10 @@ pub struct Preparation {
     pub video_decoding: Option<Vec<Decode>>,
     /// The length of the engine's message for `String.fromCodePoint(-1)`.
     pub message_length: Option<JsValue>,
+    /// Whether a canvas's video track rounds an aspect ratio limit just above 1 up to the next
+    /// double. Absent if the browser does not report the limit in time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio_rounds_up: Option<bool>,
 }
 
 /// An ICE candidate and when it arrived, in epoch milliseconds.
@@ -116,6 +121,17 @@ pub enum Measurement {
         preparation: Preparation,
         snapshot: Box<Snapshot>,
     },
+}
+
+impl Measurement {
+    /// Moves the probe to where it is scheduled, `started_ms`. The connection's candidates keep
+    /// their times.
+    pub(crate) fn begin_at(&mut self, started_ms: i64) {
+        if let Self::Observed { snapshot, .. } = self {
+            snapshot.finished_ms += started_ms - snapshot.started_ms;
+            snapshot.started_ms = started_ms;
+        }
+    }
 }
 
 pub(super) fn delta(end: i64, start: i64) -> Result<i64> {
@@ -275,6 +291,9 @@ impl Fields {
         };
         let Prepared { codecs, support } = self.prepare(preparation)?;
         result.insert(MEDIA_CODECS.to_owned(), codecs);
+        if let Some(rounds_up) = preparation.aspect_ratio_rounds_up {
+            result.insert(MEDIA_ASPECT_RATIO.to_owned(), json!(rounds_up));
+        }
         let Some(snapshot) = snapshot else {
             return Ok(result);
         };
@@ -302,9 +321,8 @@ impl Fields {
         };
         let elapsed = delta(snapshot.finished_ms, snapshot.started_ms)?;
         let reported = |error: Option<&JsValue>| error.filter(|error| js::truthy(error)).cloned();
-        // A ready connection is reported using the state field's own name as its value.
         let fields = [
-            (MEDIA_STATE, Some(json!(MEDIA_STATE))),
+            (MEDIA_STATE, Some(json!(MEDIA_CONNECTED))),
             (MEDIA_CANDIDATES, Some(json!(candidates))),
             (MEDIA_DATA_CHANNEL, connection.data_channel.clone()),
             (MEDIA_SDP, Some(sdp.clone())),
@@ -341,9 +359,14 @@ impl Fields {
     /// skipped for the V8 message length when no excluded type reports a result.
     pub fn observed(&self, record: &JsObject, started_ms: i64) -> Result<Measurement> {
         let measurement = self.read(record, started_ms)?;
+        let rebuilt = self.collect(&measurement)?;
+        let names = record.keys().chain(rebuilt.keys());
+        let differing: BTreeSet<&String> = names
+            .filter(|name| record.get(*name) != rebuilt.get(*name))
+            .collect();
         ensure!(
-            self.collect(&measurement)? == *record,
-            "the media record holds values the probe would not write"
+            differing.is_empty(),
+            "the media record holds values the probe would not write in {differing:?}"
         );
         Ok(measurement)
     }
@@ -411,6 +434,10 @@ impl Fields {
             audio_decoding: self.decodes(&self.audio_types, audio_decoding, skipped),
             video_decoding: self.decodes(&self.video_types, video_decoding, skipped),
             message_length: skipped.then(|| json!(V8_MESSAGE_LENGTH)),
+            aspect_ratio_rounds_up: match record.get(MEDIA_ASPECT_RATIO) {
+                Some(JsValue::Bool(rounds_up)) => Some(*rounds_up),
+                _ => None,
+            },
         };
 
         let candidates: Vec<JsObject> = js::from_value(field(MEDIA_CANDIDATES)?.clone())
@@ -504,11 +531,13 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Box<Fields>> {
         "getCapabilities",
         "decodingInfo",
         MEDIA_STATE,
+        MEDIA_CONNECTED,
         MEDIA_CODECS,
         MEDIA_SUPPORT,
         MEDIA_CANDIDATES,
         MEDIA_SDP,
         MEDIA_ICE_STATE,
+        MEDIA_ASPECT_RATIO,
     ]) {
         return None;
     }
@@ -533,7 +562,7 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Box<Fields>> {
     };
     joined().or_else(|| {
         // Builds with hex names list each type: the audio types, the video types, then the
-        // excluded types, which mix both.
+        // excluded types, which mix both. Later builds pick the excluded types out of the others.
         let is_media = |text: &str| text.starts_with("audio/") || text.starts_with("video/");
         let run: Vec<String> = decoded
             .iter()
@@ -548,11 +577,20 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Box<Fields>> {
         };
         let (audio, rest) = run.split_at(leading(&run, "audio/"));
         let (video, excluded) = rest.split_at(leading(rest, "video/"));
+        let mut excluded = excluded.to_vec();
+        if excluded.is_empty() {
+            let listed = audio.iter().chain(video).cloned();
+            excluded.extend(listed.filter(|text| {
+                ["ac-3", "ec-3", "theora"]
+                    .iter()
+                    .any(|codec| text.contains(codec))
+            }));
+        }
         (!audio.is_empty() && !video.is_empty() && !excluded.is_empty()).then(|| {
             Box::new(Fields {
                 audio_types: audio.to_vec(),
                 video_types: video.to_vec(),
-                excluded_types: excluded.to_vec(),
+                excluded_types: excluded,
             })
         })
     })

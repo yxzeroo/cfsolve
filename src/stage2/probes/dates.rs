@@ -1,7 +1,11 @@
 //! Calendar operations used by the date-parsing probe, in the host time zone.
 
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local, NaiveDate, NaiveTime, TimeZone, Utc};
+use chrono_tz::Tz;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
@@ -9,6 +13,7 @@ use crate::engine::Engine;
 use crate::js::{JsObject, json};
 use crate::stage2::analysis::recognize::ProbeView;
 use crate::stage2::reference;
+use crate::vm::field_name;
 
 /// The historical years the probe parses.
 const YEARS: [i32; 5] = [999, 1060, 1937, 1945, 1989];
@@ -23,18 +28,56 @@ pub struct Fields {
     pub modified: bool,
 }
 
+/// What a probe's `DateTimeFormat` writes before the zone's name. It formats the month and the zone
+/// of December 29, 1989.
+pub(crate) const ZONE_TEXT: &str = "December at ";
+
+/// Zone names as English browsers write them for that date, with the IANA zones each names.
+/// Generated with ICU, for every zone of the tz database.
+const ZONE_NAMES: &str = include_str!("zone_names.json");
+
+/// That probe's text in the host time zone, so that it agrees with the zone reported elsewhere.
+pub(crate) fn zone_text() -> Result<String> {
+    let zone = iana_time_zone::get_timezone().context("reading the host IANA time zone")?;
+    let offset = Local::now().offset().local_minus_utc() / 60;
+    Ok(format!("{ZONE_TEXT}{}", zone_name(&zone, offset)))
+}
+
+/// The name of the IANA zone `zone`, or its `offset` in minutes, which browsers write for zones
+/// without a name.
+fn zone_name(zone: &str, offset: i32) -> String {
+    static NAMES: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
+        let names: HashMap<String, Vec<String>> =
+            serde_json::from_str(ZONE_NAMES).expect("the zone names are valid");
+        let names = names.into_iter();
+        names
+            .flat_map(|(name, zones)| zones.into_iter().map(move |zone| (zone, name.clone())))
+            .collect()
+    });
+    NAMES.get(zone).cloned().unwrap_or_else(|| {
+        let sign = if offset < 0 { '-' } else { '+' };
+        let minutes = offset.unsigned_abs();
+        format!("GMT{sign}{:02}:{:02}", minutes / 60, minutes % 60)
+    })
+}
+
 impl Fields {
     /// Collects date-parsing results for the current time in the host time zone, using
     /// `engine`'s rules.
-    pub fn collect(&self, engine: Engine) -> Result<JsObject> {
+    pub fn collect(&self, now_ms: i64, engine: Engine) -> Result<JsObject> {
+        let now = DateTime::from_timestamp_millis(now_ms).context("the probe starts at no date")?;
         let name = iana_time_zone::get_timezone().context("reading the host IANA time zone")?;
-        self.collect_in(&Local, &name, Utc::now(), engine)
+        // Windows does not know offsets from before standard time, which browsers report.
+        match name.parse::<Tz>() {
+            Ok(zone) => self.collect_in(&zone, &name, now, engine),
+            Err(_) => self.collect_in(&Local, &name, now, engine),
+        }
     }
 
     /// Collects dates in `zone` at `now`, reporting the zone as `name`.
-    fn collect_in<Tz: TimeZone>(
+    fn collect_in<Z: TimeZone>(
         &self,
-        zone: &Tz,
+        zone: &Z,
         name: &str,
         now: DateTime<Utc>,
         engine: Engine,
@@ -82,7 +125,7 @@ impl Fields {
     }
 }
 
-fn local_minus_utc_minutes<Tz: TimeZone>(zone: &Tz, date: NaiveDate) -> Result<i64> {
+fn local_minus_utc_minutes<Z: TimeZone>(zone: &Z, date: NaiveDate) -> Result<i64> {
     let midnight = date.and_time(NaiveTime::MIN);
     let local = zone
         .from_local_datetime(&midnight)
@@ -92,7 +135,8 @@ fn local_minus_utc_minutes<Tz: TimeZone>(zone: &Tz, date: NaiveDate) -> Result<i
 }
 
 /// Recovers output fields for the five historical years. Each field name precedes its year in
-/// the probe's strings.
+/// the probe's strings, unless the build numbers its result fields. Those builds report the years
+/// first, in order, and pass them to a helper as numbers.
 pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
     let strings = &probe.strings;
     let outputs = [
@@ -111,6 +155,12 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
             (YEARS.contains(&year) && strings.stores(&pair[0])).then(|| (pair[0].clone(), year))
         })
         .collect();
+    let numbered: IndexMap<String, i32> = (0..)
+        .map(field_name)
+        .zip(YEARS)
+        .filter(|(field, _)| strings.stores(field))
+        .collect();
+    let years = if years.is_empty() { numbered } else { years };
     let modified = strings.has("lastModified")
         && strings.stores_all(&[reference::DATES_LAST_MODIFIED, reference::DATES_NOW]);
     (years.len() == YEARS.len()).then_some(Fields { years, modified })
@@ -122,6 +172,22 @@ mod tests {
 
     use super::*;
     use crate::js::{self, JsValue};
+
+    #[test]
+    fn names_zones_as_browsers_do() {
+        for (zone, offset, name) in [
+            ("UTC", 0, "Coordinated Universal Time"),
+            ("America/New_York", -300, "Eastern Standard Time"),
+            // It is summer there in December.
+            ("Australia/Sydney", 600, "Australian Eastern Daylight Time"),
+            ("Asia/Calcutta", 330, "India Standard Time"),
+            ("Asia/Kolkata", 330, "India Standard Time"),
+            ("Nowhere/Land", -210, "GMT-03:30"),
+        ] {
+            assert_eq!(zone_name(zone, offset), name, "{zone}");
+        }
+        assert!(zone_text().unwrap().starts_with(ZONE_TEXT));
+    }
 
     fn fields() -> Fields {
         js::from_value(json!({"years": {"legacy": 999, "old": 1060, "winter": 1989}})).unwrap()
@@ -143,20 +209,27 @@ mod tests {
         assert_eq!(webkit["legacy"], webkit["old"]);
     }
 
+    /// Recorded in New York and in Shanghai.
     #[test]
-    fn historical_offsets_keep_their_sign_in_the_host_zone() {
+    fn historical_offsets_are_the_zones_mean_time() {
         let now = DateTime::from_timestamp_millis(1791160488831).unwrap();
-        let name = iana_time_zone::get_timezone().unwrap();
-        let result = fields()
-            .collect_in(&Local, &name, now, Engine::Chromium)
-            .unwrap();
-        assert_eq!(result["legacy"], 0);
-        // The fixed values hold in New York; other hosts still run the arithmetic.
-        if result[reference::DATES_ZONE] == "America/New_York" {
-            assert_eq!(result["old"], -296);
-            assert_eq!(result["winter"], -300);
-            assert_eq!(result[reference::DATES_TODAY], 240);
-            assert_eq!(result[reference::DATES_OFFSET], 240);
+        for (zone, old, winter, today) in [
+            (Tz::America__New_York, -296, -300, 240),
+            (Tz::Asia__Shanghai, 485, 480, -480),
+        ] {
+            let result = fields()
+                .collect_in(&zone, zone.name(), now, Engine::Chromium)
+                .unwrap();
+            assert_eq!(result["legacy"], 0);
+            assert_eq!(result["old"], old);
+            assert_eq!(result["winter"], winter);
+            assert_eq!(result[reference::DATES_TODAY], today);
+            assert_eq!(result[reference::DATES_OFFSET], today);
         }
+        assert!(
+            fields()
+                .collect(now.timestamp_millis(), Engine::Chromium)
+                .is_ok()
+        );
     }
 }

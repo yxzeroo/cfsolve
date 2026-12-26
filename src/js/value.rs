@@ -152,6 +152,7 @@ impl JsValue {
 }
 
 /// [`JsValue::stringify`] for an object, which always has a serialization.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn stringify_object(properties: &JsObject) -> String {
     let mut out = String::new();

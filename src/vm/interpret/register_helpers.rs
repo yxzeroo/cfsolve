@@ -19,7 +19,7 @@ use crate::vm::HashSet;
 use crate::vm::extract::{self, Accessors};
 use crate::vm::registers::Member;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Helper {
     Mask,
     /// Stores the program counter, returning the value if `returns` and nothing otherwise.
@@ -74,7 +74,7 @@ pub(super) fn recognize(
         .collect();
     let recognizer = Recognizer { script };
     if let Some(accessors) = accessors
-        && let [Statement::IfStatement(branch)] = &body.statements[..]
+        && let [Statement::IfStatement(branch)] = before_return(&body.statements)
         && let Some(helper) = recognizer.wrapper(accessors, branch, &parameters)
     {
         return Some(helper);
@@ -398,6 +398,16 @@ fn call_statement<'b, 'a>(
     ast::direct_call(expression.without_parentheses())
 }
 
+/// `statements` without a final `return;`, which changes nothing.
+fn before_return<'b, 'a>(statements: &'b [Statement<'a>]) -> &'b [Statement<'a>] {
+    match statements {
+        [before @ .., Statement::ReturnStatement(returned)] if returned.argument.is_none() => {
+            before
+        }
+        statements => statements,
+    }
+}
+
 /// Whether every return in `body`, outside nested functions, returns nothing.
 fn returns_nothing(body: &FunctionBody<'_>) -> bool {
     struct Returns(bool);
@@ -504,9 +514,9 @@ pub(super) mod tests {
     #[test]
     fn native_bookkeeping_matches_interpretation() {
         for source in [
-            "function f(a,b) { var x,y; x = a.L ^ (b & 65535); y = x * 403; if (a.j === 1) { a.i ^= y; } if (1 === a.m) { a.l ^= y; } a.h = x; a.L = y; }",
-            "function f(a,b) { if (typeof b === 'number' && (b | 0) === b && (b !== 0 || 1/b > 0)) { a.j=1; a.i=b^a.h; } else { a.j=0; a.A=b; } return b; }",
-            "function f(a,b) { if ('number' === typeof b && b === (0 | b) && (b !== 0 || 1/b > 0)) { a.m=1; a.l=a.h^b; } else { a.m=0; a.v=b; } return b; }",
+            "function f(a,b) { var x,y; x = a.U ^ (b & 65535); y = x * 403; if (a.P === 1) { a.v ^= y; } if (1 === a.R) { a.A ^= y; } a.m = x; a.U = y; }",
+            "function f(a,b) { if (typeof b === 'number' && (b | 0) === b && (b !== 0 || 1/b > 0)) { a.P=1; a.v=b^a.m; } else { a.P=0; a.$=b; } return b; }",
+            "function f(a,b) { if ('number' === typeof b && b === (0 | b) && (b !== 0 || 1/b > 0)) { a.R=1; a.A=a.m^b; } else { a.R=0; a.aa=b; } return b; }",
             "function f(b) { if (typeof b !== 'number') throw new TypeError; return b; }",
         ] {
             assert_native_matches_interpreted(source, |script, function| {
@@ -520,11 +530,11 @@ pub(super) mod tests {
     #[test]
     fn recognizes_accessors_and_their_wrappers() {
         let source = "function read(r,i) { return r.H[i]; }\
-            function write(r,i,v) { if (i === r.D) pc(r,v); else r.H[i] = v; }\
-            function save(r,i) { if (-4 === r.J[i]) { return r.H[i]; } else { return read(r,i); } }\
+            function write(r,i,v) { if (i === r.G) pc(r,v); else r.H[i] = v; }\
+            function save(r,i) { if (-4 === r.D[i]) { return r.H[i]; } else { return read(r,i); } }\
             function restore(r,i,v) { if (typeof v === 'object' && has(v)) { closure(r,i,v); } else { write(r,i,v); } }\
-            function swapped(r,i) { if (-4 === r.J[i]) { return r.H[i]; } else { return read(i,r); } }\
-            function other(r,i) { if (-4 === r.J[i]) { return r.J[i]; } else { return read(r,i); } }\
+            function swapped(r,i) { if (-4 === r.D[i]) { return r.H[i]; } else { return read(i,r); } }\
+            function other(r,i) { if (-4 === r.D[i]) { return r.D[i]; } else { return read(r,i); } }\
             function sideways(r,i,v) { if (v) { closure(r,i,v); } else { write(r,v,i); } }\
             function returning(r,i,v) { write(r,i,v); return v; }";
         let parsed = ParsedScript::parse("t", source).expect("test helper must parse");

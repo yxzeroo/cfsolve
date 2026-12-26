@@ -6,9 +6,10 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::payload::{Document, Layout, State};
-use super::reference::ERROR_MESSAGE_LENGTH_RESULT;
+use super::reference::{ERROR_MESSAGE_LENGTH_FIELD, ERROR_MESSAGE_LENGTH_RESULT};
 use super::registry::{Kind, Operation};
 use super::vocabulary::Vocabulary;
+use crate::challenge::wire::Results;
 use crate::js::{self, JsObject, JsValue, Options, Payload, json};
 
 /// Initial status set by the record wrapper before collection.
@@ -128,6 +129,9 @@ pub struct Probe {
     /// browser's recorded order.
     #[serde(default)]
     pub writes: WriteOrder,
+    /// Labels the probe reports, each with the one an exception handler reports instead.
+    #[serde(default)]
+    pub thrown: Vec<(String, String)>,
     /// Session literals recovered from result writes that cannot be replayed unchanged.
     #[serde(default)]
     pub replay_literals: JsObject,
@@ -179,6 +183,9 @@ pub struct ProbePlan {
     /// their features on first use.
     #[serde(skip)]
     pub(crate) vocabulary: OnceLock<Vocabulary>,
+    /// How the program writes the results, if it does so itself.
+    #[serde(skip)]
+    pub results: Option<Results>,
 }
 
 impl ProbePlan {
@@ -270,7 +277,7 @@ impl ProbePlan {
         document: &Document,
         pending_ms: i64,
     ) -> Result<Payload> {
-        // The error-message probe publishes its length beside its record.
+        // The error-message probe publishes the length in its record under a name of its own.
         let mut lengths = JsObject::new();
         for probe in &self.probes {
             if let Some(Operation::ErrorMessageLength {}) = &probe.operation {
@@ -279,7 +286,7 @@ impl ProbePlan {
                     .to_session(probe.position(), ERROR_MESSAGE_LENGTH_RESULT);
                 let length = records
                     .get(&probe.index.to_string())
-                    .and_then(|record| record.get(field))
+                    .and_then(|record| record.get(ERROR_MESSAGE_LENGTH_FIELD))
                     .cloned()
                     .with_context(|| format!("probe {} recorded no length", probe.index))?;
                 lengths.insert(field.to_owned(), length);

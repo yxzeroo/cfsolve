@@ -1,4 +1,4 @@
-//! Image load dimensions and the API properties sampled at completion.
+//! Image load dimensions and the Server-Timing descriptions its response carries.
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -15,15 +15,22 @@ pub struct Fields {
     /// The session's option naming the platform segment of the request path.
     pub platform_property: String,
     pub url_path: String,
+    /// The Server-Timing metric whose descriptions the probe reports.
+    pub metric: String,
 }
 
-/// How the image's load ended, and the API properties sampled then.
+/// How the image's load ended.
 pub struct Measurement {
     /// The dimensions of an image that loaded.
     pub dimensions: Option<Dimensions>,
-    pub effective_type: String,
-    pub online: bool,
+    /// The name and description of each Server-Timing metric of the response.
+    pub metrics: Vec<(String, String)>,
 }
+
+/// The probe reports at most this many distinct descriptions, each at most this many UTF-16 code
+/// units long.
+const DESCRIPTIONS: usize = 4;
+const DESCRIPTION_LENGTH: usize = 8192;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Dimensions {
@@ -35,11 +42,10 @@ impl Measurement {
     /// Interprets an image response, reading `body` on success. Reports a load failure if the
     /// body has no recognizable dimensions.
     #[must_use]
-    pub fn loaded(body: Option<&[u8]>, effective_type: &str, online: bool) -> Self {
+    pub fn loaded(body: Option<&[u8]>, metrics: Vec<(String, String)>) -> Self {
         Self {
             dimensions: body.and_then(image_size),
-            effective_type: effective_type.to_owned(),
-            online,
+            metrics,
         }
     }
 }
@@ -93,23 +99,21 @@ impl Fields {
                 reference::IMAGE_LOAD_ERROR.to_owned(),
             ),
         };
-        let effective_type = if input.effective_type.is_empty() {
-            "unknown"
-        } else {
-            input.effective_type.as_str()
-        };
+        let mut descriptions: Vec<&str> = Vec::new();
+        for (name, description) in &input.metrics {
+            if descriptions.len() < DESCRIPTIONS
+                && *name == self.metric
+                && description.encode_utf16().count() <= DESCRIPTION_LENGTH
+                && !descriptions.contains(&description.as_str())
+            {
+                descriptions.push(description);
+            }
+        }
         let fields = [
             (reference::IMAGE_WIDTH, json!(width)),
             (reference::IMAGE_HEIGHT, json!(height)),
             (reference::IMAGE_TIMESTAMP, json!(self.timestamp_value)),
-            (reference::IMAGE_EFFECTIVE_TYPE, json!(effective_type)),
-            (reference::IMAGE_ONLINE, json!(input.online.to_string())),
-            // The image has always finished loading when it is sampled.
-            (reference::IMAGE_COMPLETE, json!("true")),
-            (
-                reference::IMAGE_NATURAL_WIDTH,
-                json!(input.dimensions.map_or(0, |dimensions| dimensions.width)),
-            ),
+            (reference::IMAGE_DESCRIPTIONS, json!(descriptions)),
         ];
         JsObject::from_iter(fields.map(|(field, value)| (field.to_owned(), value)))
     }
@@ -120,14 +124,12 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
     if !(strings.stores_all(&[
         reference::IMAGE_WIDTH,
         reference::IMAGE_HEIGHT,
-        reference::IMAGE_EFFECTIVE_TYPE,
-        reference::IMAGE_ONLINE,
-        reference::IMAGE_COMPLETE,
-        reference::IMAGE_NATURAL_WIDTH,
         reference::IMAGE_TIMESTAMP,
+        reference::IMAGE_DESCRIPTIONS,
     ]) && strings.has_all(&[
-        "naturalWidth",
+        "serverTiming",
         "preload",
+        reference::IMAGE_METRIC,
         reference::IMAGE_LOAD_ERROR,
         reference::IMAGE_PENDING,
         reference::IMAGE_WORKER_TIMEOUT,
@@ -138,7 +140,8 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
     Some(Fields {
         timestamp_value: strings.decoded_after(reference::IMAGE_TIMESTAMP)?,
         platform_property: probe.session_name(reference::PLATFORM_OPTION),
-        url_path: strings.decoded_starting("/ci/")?,
+        url_path: strings.decoded_starting("/di/")?,
+        metric: probe.session_name(reference::IMAGE_METRIC),
     })
 }
 
@@ -159,5 +162,20 @@ mod tests {
         let gif = b"GIF89a\x2c\x01\x41\x00";
         assert_eq!(image_size(gif), size);
         assert_eq!(image_size(b"not an image"), None);
+    }
+
+    #[test]
+    fn reports_distinct_descriptions_of_its_metric() {
+        let fields = Fields {
+            timestamp_value: "1".into(),
+            platform_property: "p".into(),
+            url_path: "/di/".into(),
+            metric: "m".into(),
+        };
+        let metrics = [("m", "a"), ("other", "b"), ("m", "a"), ("m", "c")];
+        let metrics = metrics.map(|(name, text)| (name.to_owned(), text.to_owned()));
+        let record = fields.collect(&Measurement::loaded(None, metrics.to_vec()));
+        assert_eq!(record[reference::IMAGE_DESCRIPTIONS], json!(["a", "c"]));
+        assert_eq!(record[reference::IMAGE_WIDTH], reference::IMAGE_LOAD_ERROR);
     }
 }

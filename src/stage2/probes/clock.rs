@@ -26,7 +26,7 @@ pub(crate) fn collect(readings: &[[f64; 2]]) -> Result<JsObject> {
         }
     }
     Ok(JsObject::from_iter([(
-        reference::SHARED_RESULT.to_owned(),
+        reference::CLOCK_RESULT.to_owned(),
         JsValue::String(ryu_js::Buffer::new().format(minimum).to_owned()),
     )]))
 }
@@ -37,7 +37,7 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<()> {
         .features()
         .iter()
         .any(|text| text.starts_with("for(var a=1,b=1,c,d=0;5E3>d;d++)"));
-    (worker && strings.stores(reference::SHARED_RESULT) && strings.has(reference::CLOCK_FALLBACK))
+    (worker && strings.stores(reference::CLOCK_RESULT) && strings.has(reference::CLOCK_FALLBACK))
         .then_some(())
 }
 
@@ -54,7 +54,7 @@ mod tests {
         readings[9] = [10.0, 10.125];
         readings.push([0.0, 0.001]); // The worker only runs 5000 iterations.
         assert_eq!(
-            collect(&readings).unwrap()[reference::SHARED_RESULT],
+            collect(&readings).unwrap()[reference::CLOCK_RESULT],
             json!("0.125")
         );
     }

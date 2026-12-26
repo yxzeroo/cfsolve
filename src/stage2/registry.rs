@@ -21,6 +21,7 @@ use super::{benchmark, proof};
 use crate::embedding_page::page::PageSignals;
 use crate::engine::Engine;
 use crate::js::{JsObject, JsValue, Window};
+use crate::performance_clock;
 
 /// Whether a probe uses stored answers or current measurements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -277,6 +278,8 @@ pub struct Facts {
 /// Current-session observations used by computed probes.
 #[derive(Default)]
 pub struct Observed {
+    /// When the date probe reads the clock, in epoch milliseconds.
+    pub date_ms: Option<i64>,
     /// What the embedding page reported about itself, which the parent info probe copies.
     pub(crate) page_signals: Option<PageSignals>,
     pub media: Option<media::Measurement>,
@@ -374,7 +377,10 @@ impl Operation {
                 observed.page_signals.as_ref(),
                 "the embedding page's signals",
             )?)),
-            Self::DateParsingOffsets(fields) => fields.collect(engine),
+            Self::DateParsingOffsets(fields) => {
+                let now_ms = observed.date_ms.unwrap_or_else(performance_clock::epoch_ms);
+                fields.collect(now_ms, engine)
+            }
             Self::NetworkInformation(fields) => {
                 let connection = facts.connection.as_ref();
                 Ok(project(&fields.properties, connection, Missing::Null))

@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::{fs, mem};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
 use wreq::header::USER_AGENT;
@@ -44,6 +44,8 @@ pub(crate) struct Page {
     /// renders once its first response arrives, later than sites do.
     pub challenge_page_timeline: Timeline,
     pub intervals: Intervals,
+    /// Those of widgets on challenge pages, if they differ.
+    pub challenge_page_intervals: Option<Intervals>,
     pub orchestrator_pacing: OrchestratorPacing,
     /// Resource timing for fetches whose total duration is the only measurement available.
     pub resource_timing: Reporting,
@@ -55,6 +57,14 @@ impl Page {
         match embedding {
             Embedding::Site => &self.timeline,
             Embedding::ChallengePage => &self.challenge_page_timeline,
+        }
+    }
+
+    /// The first payload's intervals for a widget in `embedding`.
+    pub(crate) fn widget_intervals(&self, embedding: Embedding) -> &Intervals {
+        match (embedding, &self.challenge_page_intervals) {
+            (Embedding::ChallengePage, Some(intervals)) => intervals,
+            _ => &self.intervals,
         }
     }
 }
@@ -91,7 +101,6 @@ pub(crate) struct Profile {
     /// stored capabilities, the transport user agent, and explicit profile overrides.
     pub facts: Facts,
     pub document: Document,
-    pub image: ImageProbe,
     /// Window globals the iframe holds when the payload is sent.
     #[serde(default)]
     pub window: Window,
@@ -104,16 +113,6 @@ pub(crate) struct Profile {
     pub pending_ms: u32,
 }
 
-/// Navigator values read by the image probe. Connection data must match the network information
-/// probe.
-#[derive(Deserialize)]
-pub(crate) struct ImageProbe {
-    /// `navigator.connection.effectiveType`.
-    pub effective_type: String,
-    /// `navigator.onLine`.
-    pub online: bool,
-}
-
 /// Fingerprint settings loaded for a solve.
 #[derive(Deserialize)]
 struct Fingerprint {
@@ -124,6 +123,7 @@ struct Fingerprint {
     timeline: Timeline,
     challenge_page_timeline: Timeline,
     intervals: Intervals,
+    challenge_page_intervals: Option<Intervals>,
     orchestrator: OrchestratorPacing,
     resource_timing: Reporting,
     interaction: Viewport,
@@ -177,22 +177,12 @@ impl Browser {
             timeline: fingerprint.timeline,
             challenge_page_timeline: fingerprint.challenge_page_timeline,
             intervals: fingerprint.intervals,
+            challenge_page_intervals: fingerprint.challenge_page_intervals,
             orchestrator_pacing: fingerprint.orchestrator,
             resource_timing: fingerprint.resource_timing,
         };
         let mut profile = fingerprint.second;
         let facts = &mut profile.facts;
-        // The image and network information probes must report the same connection.
-        if let Some(effective_type) = facts
-            .connection
-            .as_ref()
-            .and_then(|connection| connection.get("effectiveType"))
-        {
-            ensure!(
-                effective_type.as_str() == Some(profile.image.effective_type.as_str()),
-                "fingerprint `second.image.effective_type` disagrees with `second.facts.connection.effectiveType`"
-            );
-        }
         facts.navigator = navigator(
             answers.as_ref().map(|answers| &answers.navigator),
             mem::take(&mut facts.navigator),
@@ -246,16 +236,15 @@ fn stored_answers(directory: &Path, path: Option<&Path>) -> Result<Option<Answer
     Ok(Some(answers))
 }
 
+/// Reads the section at `pointer` of the tracked iOS Safari profile for tests.
 #[cfg(test)]
-impl Browser {
-    /// Loads the tracked iOS Safari profile for tests.
-    pub(crate) fn safari() -> &'static Self {
-        static SAFARI: std::sync::OnceLock<Browser> = std::sync::OnceLock::new();
-        SAFARI.get_or_init(|| {
-            let profile = Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles/safari-26-ios.json");
-            Self::read(profile).expect("the tracked iOS Safari profile loads")
-        })
-    }
+pub(crate) fn safari_section<T: serde::de::DeserializeOwned>(pointer: &str) -> T {
+    let profile: Value = serde_json::from_str(include_str!("../profiles/safari-26-ios.json"))
+        .expect("the tracked iOS Safari profile is JSON");
+    let section = profile
+        .pointer(pointer)
+        .expect("the profile has the section");
+    T::deserialize(section).expect("the section is complete")
 }
 
 #[cfg(test)]
@@ -300,7 +289,6 @@ mod tests {
             "second": {"facts": {"navigator": {"hardwareConcurrency": 4},
                     "connection": {"effectiveType": "4g"}},
                 "document": {"shadow_root": "{}"},
-                "image": {"effective_type": "4g", "online": true},
                 "durations": {"image": 5}, "startup_ms": 400, "pending_ms": 15}
         });
         fingerprint["transport"]["requests"] = tracked["transport"]["requests"].clone();
@@ -391,8 +379,6 @@ mod tests {
                 None,
                 "missing field `benchmark_worker`",
             ),
-            ("/second/image", None, "missing field `image`"),
-            ("/second/image/online", None, "missing field `online`"),
             (
                 "/second/durations/image",
                 Some(Value::from(-5)),
@@ -407,11 +393,6 @@ mod tests {
                 "/second/facts/navigator/hardwareConcurrency",
                 Some(Value::from("4")),
                 "the navigator has no numeric `hardwareConcurrency`",
-            ),
-            (
-                "/second/facts/connection/effectiveType",
-                Some(Value::from("3g")),
-                "disagrees",
             ),
         ] {
             let mut fingerprint = complete();
@@ -441,10 +422,12 @@ mod tests {
         assert_eq!(solve.profile.durations["image"], 5);
         assert_eq!(solve.profile.startup_ms, 400);
         assert_eq!(solve.hardware_concurrency, 4.0);
-        assert_eq!(solve.profile.image.effective_type, "4g");
-        assert!(solve.profile.image.online);
         assert!(solve.answers.is_none());
     }
+
+    /// Profiles whose stored answers were recorded before the embedded reference build. They need
+    /// a new recording, and loading them says so.
+    const OUTDATED: [&str; 1] = ["safari-26-ios.json"];
 
     #[test]
     fn tracked_profiles_load_with_their_answers() {
@@ -452,6 +435,13 @@ mod tests {
         for entry in fs::read_dir(profiles).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().is_none_or(|extension| extension != "json") {
+                continue;
+            }
+            if OUTDATED.iter().any(|name| path.ends_with(name)) {
+                let error = Browser::read(&path)
+                    .err()
+                    .expect("the answers are outdated");
+                assert!(error.to_string().contains("reference build"), "{error}");
                 continue;
             }
             let browser = Browser::read(&path)

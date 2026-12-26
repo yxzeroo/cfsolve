@@ -14,10 +14,12 @@ use std::mem;
 use std::ops::Range;
 
 use anyhow::{Context, Result, ensure};
+use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 pub use super::audit_globals::{Globals, Signature};
-use super::probes::worker_navigator;
+use super::probes::{dates, worker_navigator};
 use super::records::{ArrangedFields, Probe, ProbePlan};
 use super::reference::{
     ENVIRONMENT_AUDIT_DECODED, ENVIRONMENT_AUDIT_ENCODED, ENVIRONMENT_AUDIT_GROUPS,
@@ -25,12 +27,15 @@ use super::reference::{
     STYLESHEETS_HASH, WORKER_NAVIGATOR_RESULT,
 };
 use super::registry::{AUDIT_PROBE, Kind, Operation, Treatment};
+use super::samples::{self, Samples};
 pub use super::stylesheets::Stylesheet;
 use super::trace::Trace;
 use super::vocabulary::{self, Vocabulary};
-use super::{analysis, stylesheets};
+use super::{analysis, caught, shuffle, stylesheets};
+use crate::challenge::program::PreparedSession;
 use crate::http::ResponseMetrics;
 use crate::js::{JsObject, JsValue, Options, Payload, json};
+use crate::performance_clock::PerformanceClock;
 use crate::script::Source;
 
 /// One device's stored answers.
@@ -45,6 +50,9 @@ pub struct Answers {
     /// Definitions of the captured iframe globals, under the audit's stored names.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub globals: BTreeMap<String, Signature>,
+    /// The values other recordings of the device have for measurements, by probe and field.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub samples: BTreeMap<usize, Samples>,
     /// CSSOM measurements, checked against the current CSS before reuse.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stylesheets: Vec<Stylesheet>,
@@ -61,6 +69,18 @@ pub struct Stored {
     /// the probe.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub late: Vec<String>,
+}
+
+impl Stored {
+    /// The fields as `probe`'s program orders and names them.
+    #[must_use]
+    pub fn fields_for(&self, probe: &Probe, vocabulary: &Vocabulary) -> JsObject {
+        let mut fields = self.fields.clone();
+        shuffle::apply(&probe.features, &mut fields);
+        vocabulary.rewrite_to_session(probe.position(), &mut fields);
+        caught::apply(probe, &mut fields);
+        fields
+    }
 }
 
 impl Answers {
@@ -99,12 +119,29 @@ impl Answers {
         Ok(())
     }
 
+    /// Adds the measurements of `other`, another recording of the same device.
+    pub fn sample(&mut self, other: &Self) {
+        for (probe, stored) in &self.probes {
+            if *probe != AUDIT_PROBE
+                && let Some(other) = other.probes.get(probe)
+            {
+                let samples = self.samples.entry(*probe).or_default();
+                samples::add(&stored.fields, &other.fields, samples);
+            }
+        }
+        self.samples.retain(|_, samples| !samples.is_empty());
+    }
+
     /// Builds stored answers from a captured iframe script, probe program, and second payload.
     pub fn capture(source: &Source, program: &[u8], payload: &Payload) -> Result<Self> {
         let analysis = analysis::analyze(source, program)?;
         let plan = analysis.plan();
         let vocabulary = plan.vocabulary();
         let globals = Globals::capture(source)?;
+        // Extraction needs an iframe URL only to resolve the POST URL.
+        let iframe = Url::parse("https://challenges.cloudflare.com/")?;
+        let prepared = PreparedSession::try_new(source, &iframe)?;
+        let format = prepared.program().serializer.record_names();
         let envelope = &plan.record_fields;
         let envelope_names = envelope.names();
         let is_envelope = |name: &String| envelope_names.contains(&name.as_str());
@@ -134,7 +171,7 @@ impl Answers {
                 .keys()
                 .skip(marks)
                 .filter(|name| !is_envelope(name))
-                .map(|name| vocabulary.to_reference(position, name).to_owned())
+                .cloned()
                 .collect();
             fields.retain(|name, _| !is_envelope(name));
             let session_name = |name| vocabulary.to_session(position, name);
@@ -156,7 +193,10 @@ impl Answers {
             let Some(partner) = vocabulary.partner(position) else {
                 continue;
             };
+            shuffle::restore(&probe.features, &mut fields);
+            caught::restore(probe, &mut fields);
             vocabulary.rewrite_to_reference(position, &mut fields);
+            samples::name_by_format(&mut fields, format);
             // Replay refreshes an audit's navigation sizes and trace by reference name.
             if operation.family() == Kind::EnvironmentAudit {
                 for (name, signature) in &globals.0 {
@@ -171,10 +211,16 @@ impl Answers {
                     probe.index
                 );
             }
+            let late = late.iter().map(|name| {
+                let mut named = JsObject::from_iter([(name.clone(), JsValue::Null)]);
+                samples::name_by_format(&mut named, format);
+                let name = named.keys().next().expect("the one name");
+                vocabulary.to_reference(position, name).to_owned()
+            });
             let stored = Stored {
                 duration,
+                late: late.collect(),
                 fields,
-                late,
             };
             answers.probes.insert(partner, stored);
         }
@@ -235,7 +281,14 @@ impl<'answers> Replay<'answers> {
 
     /// Renames a stored record for `probe` and updates session-dependent values. Preserves
     /// field order and which fields were written before or after the timestamps.
-    pub fn answer(&self, probe: &Probe, session: &Session<'_>) -> Result<ArrangedFields> {
+    ///
+    /// The probe starts at `started_ms`.
+    pub fn answer(
+        &self,
+        probe: &Probe,
+        session: &Session<'_>,
+        started_ms: i64,
+    ) -> Result<ArrangedFields> {
         let position = probe.position();
         let missing = || {
             let candidate = match self.vocabulary.candidate(position) {
@@ -257,21 +310,31 @@ impl<'answers> Replay<'answers> {
         let partner = self.vocabulary.partner(position).with_context(missing)?;
         let stored = self.answers.probes.get(&partner).with_context(missing)?;
         let mut fields = stored.fields.clone();
+        if let Some(samples) = self.answers.samples.get(&partner) {
+            samples::draw(samples, &mut fields);
+        }
+        samples::retime(&probe.features, &mut fields, session.clock, started_ms);
         let measured = &self.answers.stylesheets;
         if !measured.is_empty()
             && let Some(excluded) = stylesheets::excluded_selector(probe)
         {
             stylesheets::patch(session.iframe_html, measured, excluded?, &mut fields)?;
         }
-        session.patch(probe, &mut fields, &self.answers.globals)?;
+        shuffle::apply(&probe.features, &mut fields);
+        session.patch(probe, &mut fields, &self.answers.globals, started_ms)?;
         let mut arranged = ArrangedFields::split(fields, &stored.late);
         for fields in [&mut arranged.early, &mut arranged.late] {
             self.vocabulary.rewrite_to_session(position, fields);
+            samples::name_for_session(fields, session.record_names);
             for (name, value) in &probe.replay_literals {
-                if let Some(field) = fields.get_mut(name) {
+                if let Some(field) = fields
+                    .get_mut(name)
+                    .filter(|field| !caught::is_thrown(field))
+                {
                     *field = value.clone();
                 }
             }
+            caught::apply(probe, fields);
         }
         Ok(arranged)
     }
@@ -283,8 +346,6 @@ pub struct Session<'session> {
     pub iframe_html: &'session str,
     /// The iframe's URL, which records report as the referrer, base URI and stack locations.
     pub iframe_url: &'session str,
-    /// `document.lastModified`, as the browser formats it.
-    pub modified: String,
     /// Iframe `document.referrer`, set by the embedding page's policy or empty when absent.
     pub referrer: &'session str,
     /// The iframe's navigation, which the environment audit measures.
@@ -292,13 +353,19 @@ pub struct Session<'session> {
     /// The challenge options, one of which names the Server-Timing metric the audit reads.
     pub options: &'session Options,
     /// The helpers that keep the iframe's session trace, which the audit classifies.
-    pub trace: Option<Trace>,
+    pub trace: Option<&'session Trace>,
     /// The returned program's own trace frame.
     pub controller: Option<&'session str>,
     /// Definitions in the current iframe, used to translate audited globals.
     pub globals: &'session Globals,
+    /// The names of the fields the message format has in every record.
+    pub record_names: &'session [String],
+    /// The deobfuscated iframe script.
+    pub script: &'session str,
+    /// The iframe's performance clock.
+    pub(crate) clock: &'session PerformanceClock,
     /// The audit's code for `window.Array` in this build; see [`super::array_marker`].
-    pub array_marker: Option<String>,
+    pub array_marker: Option<&'session str>,
 }
 
 impl Session<'_> {
@@ -309,12 +376,26 @@ impl Session<'_> {
         probe: &Probe,
         fields: &mut JsObject,
         recorded: &BTreeMap<String, Signature>,
+        started_ms: i64,
     ) -> Result<()> {
+        let modified = last_modified(started_ms)?;
         for value in fields.values_mut() {
-            refresh_transplant(value, self.iframe_url, &self.modified);
+            refresh_transplant(value, self.iframe_url, &modified);
+            if let JsValue::String(text) = value
+                && text.starts_with(dates::ZONE_TEXT)
+            {
+                *text = dates::zone_text()?;
+            }
         }
-        if let Some(referrer) = fields.get_mut(ENVIRONMENT_REFERRER) {
+        // Numbered result fields have the same names in every probe.
+        let family = probe.operation.as_ref().map(Operation::family);
+        if family == Some(Kind::Environment)
+            && let Some(referrer) = fields.get_mut(ENVIRONMENT_REFERRER)
+        {
             *referrer = json!(self.referrer);
+        }
+        if family != Some(Kind::EnvironmentAudit) {
+            return Ok(());
         }
         if let Some(groups) = fields
             .get_mut(ENVIRONMENT_AUDIT_GROUPS)
@@ -322,10 +403,10 @@ impl Session<'_> {
         {
             let trace = self
                 .trace
-                .as_ref()
                 .context("the environment audit needs the iframe's trace")?;
-            refresh_globals(groups, &self.globals.mapping(recorded), self.globals);
-            refresh_array(groups, self.array_marker.as_deref())?;
+            refresh_globals(groups, recorded, self.globals);
+            order_globals(groups, self.script);
+            refresh_array(groups, self.array_marker)?;
             refresh_trace(trace, groups, &probe.features, self.controller)?;
         }
         if let Some(values) = fields
@@ -432,8 +513,23 @@ fn refresh_string(text: &mut String, iframe_url: &str, modified: &str) {
     }
 }
 
+/// `document.lastModified` as the browser formats it, for a document without a `Last-Modified`
+/// header: the time it is read at, `now_ms`.
+fn last_modified(now_ms: i64) -> Result<String> {
+    let now = Local
+        .timestamp_millis_opt(now_ms)
+        .single()
+        .context("a probe starts at no local time")?;
+    Ok(now.format("%m/%d/%Y %H:%M:%S").to_string())
+}
+
 /// Substitutes this session's globals and removes unmatched names and their empty groups.
-fn refresh_globals(groups: &mut JsObject, mapping: &BTreeMap<String, String>, globals: &Globals) {
+fn refresh_globals(
+    groups: &mut JsObject,
+    recorded: &BTreeMap<String, Signature>,
+    globals: &Globals,
+) {
+    let mapping = globals.mapping(recorded);
     for (key, members) in mem::take(groups) {
         let JsValue::Array(members) = members else {
             groups.insert(key, members);
@@ -455,9 +551,38 @@ fn refresh_globals(groups: &mut JsObject, mapping: &BTreeMap<String, String>, gl
             let Some(current) = mapping.get(global) else {
                 continue;
             };
-            let current_key = globals.0.get(current).and_then(Signature::audit_value);
-            let current_key = current_key.unwrap_or(&key).to_owned();
+            // A global that no longer held its first value when it was recorded would not here.
+            let first = |globals: &BTreeMap<String, Signature>, name: &str| {
+                let value = globals.get(name).and_then(Signature::audit_value);
+                value.map(str::to_owned)
+            };
+            let changed = first(recorded, global).is_some_and(|value| value != key);
+            let current_key = first(&globals.0, current).filter(|_| !changed);
+            let current_key = current_key.unwrap_or_else(|| key.clone());
             group(groups, current_key).push(json!(format!("o.{current}")));
+        }
+    }
+}
+
+/// Lists the globals of each group in the order the `script` assigns them, which is the order the
+/// audit meets them on the window. Those the script does not assign itself come last.
+fn order_globals(groups: &mut JsObject, script: &str) {
+    let assigned = |member: &JsValue| -> Option<usize> {
+        let name = member.as_str()?.strip_prefix("o.")?;
+        if !vocabulary::is_hex_name(name) {
+            return None;
+        }
+        Some(script.find(&format!(".{name} = ")).unwrap_or(usize::MAX))
+    };
+    for members in groups.values_mut().filter_map(JsValue::as_array_mut) {
+        let places: Vec<usize> = (0..members.len())
+            .filter(|&place| assigned(&members[place]).is_some())
+            .collect();
+        let mut globals: Vec<JsValue> =
+            places.iter().map(|&place| members[place].clone()).collect();
+        globals.sort_by_key(|member| assigned(member));
+        for (place, global) in places.into_iter().zip(globals) {
+            members[place] = global;
         }
     }
 }
@@ -598,13 +723,18 @@ mod tests {
             "empty": []
         }))
         .unwrap();
+        // Both sessions hold the same kind of value, under names of their own.
+        let globals = |name: &str| {
+            Globals::installed(&Installed {
+                audit: BTreeMap::from([(name.into(), "alert".into())]),
+                ..Default::default()
+            })
+        };
+        let recorded = globals("_111111111111111111111111");
         refresh_globals(
             &mut groups,
-            &BTreeMap::from([(
-                "_111111111111111111111111".into(),
-                "_aaaaaaaaaaaaaaaaaaaaaaaa".into(),
-            )]),
-            &Globals::default(),
+            &recorded.0,
+            &globals("_aaaaaaaaaaaaaaaaaaaaaaaa"),
         );
         assert_eq!(
             json!(groups),
@@ -628,7 +758,7 @@ mod tests {
             "_222222222222222222222222": ["o._111111111111111111111111", "other"]
         }))
         .unwrap();
-        refresh_globals(&mut groups, &globals.mapping(&recorded.0), &globals);
+        refresh_globals(&mut groups, &recorded.0, &globals);
         assert_eq!(
             json!(groups),
             json!({

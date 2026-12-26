@@ -7,15 +7,18 @@
 //! made from concrete operands. Register-dependent branches produce separate
 //! output paths. Nothing is reused between programs, even for the same script.
 
-use std::cell::{Ref, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 
+use oxc::ast::ast::Function;
 use oxc::syntax::operator::{BinaryOperator, UnaryOperator};
 
+use super::copies::Copies;
+use super::string_decoder::StringDecoder;
 use super::{Invocation, Run, explore, semantics};
 use crate::js;
 use crate::vm::output::{Constant, Effect, Exit, Path, Term};
-use crate::vm::value::{JsString, Value};
+use crate::vm::value::{Callable, JsString, Value};
 use crate::vm::{HashMap, convert};
 
 mod record;
@@ -49,12 +52,41 @@ enum Op<'a> {
     Register(Id),
     Destination(Id),
     Table(Table<'a>, Id),
+    /// A number in a table.
+    Element(Table<'a>, Id),
+    /// The text of a string record.
+    Decrypt(Record),
+    /// The length of a string record's text.
+    Measure(Record),
+    /// The number a helper returns for the program, numbers and texts, such as a string's
+    /// checksum test, which returns where the next operand is.
+    Compute(&'a Function<'a>, Vec<Argument>),
+}
+
+/// The numbers of a string record, some of which are in arrays of their own. The program, which
+/// comes first, is left out.
+type Record = Vec<Part>;
+
+#[derive(Clone, PartialEq)]
+enum Part {
+    Number(Id),
+    Numbers(Vec<Id>),
+}
+
+/// An argument of [`Op::Compute`].
+#[derive(Clone, PartialEq)]
+enum Argument {
+    Program,
+    Number(Id),
+    Text(Id),
 }
 
 struct Trace<'a> {
     order: Vec<Id>,
     ops: Vec<Op<'a>>,
     values: Vec<f64>,
+    /// The decrypted texts, by the operations that decrypt them.
+    texts: HashMap<Id, JsString>,
     paths: Vec<Output>,
 }
 
@@ -68,7 +100,7 @@ struct Output {
 enum Action {
     Property(Box<[Expr; 3]>),
     SetCell(Id, Expr),
-    Record(Id, Vec<Id>, Vec<Id>),
+    Record(Id, Record),
     Set(Id, Expr),
     Let(usize, Expr),
     Throw(Expr),
@@ -97,11 +129,11 @@ impl Expr {
                 .then_some(Term::Const(Constant::String(text)))
         };
         Some(match self {
-            Self::String(id) => string(trace.string(*id)?.text()?)?,
+            Self::String(id) => string(trace.text(*id)?.text()?)?,
             Self::Chars(ids) => {
                 let mut text = String::with_capacity(ids.len());
                 for &id in ids {
-                    let entry = trace.string(id)?;
+                    let entry = trace.text(id)?;
                     let [unit] = entry.units() else { return None };
                     text.push(char::from_u32(u32::from(*unit))?);
                 }
@@ -151,10 +183,13 @@ fn regular_register(invocation: &Invocation<'_, '_>, x: f64) -> Option<u8> {
 }
 
 impl Op<'_> {
-    fn inputs(&self) -> [Option<Id>; 2] {
-        match *self {
-            Op::Const(_) => [None, None],
-            Op::Math(_, a, b) | Op::Test(_, a, b, _) => [Some(a), Some(b)],
+    fn inputs(&self, mut visit: impl FnMut(Id)) {
+        match self {
+            Op::Const(_) => {}
+            Op::Math(_, a, b) | Op::Test(_, a, b, _) => {
+                visit(*a);
+                visit(*b);
+            }
             Op::Position(i)
             | Op::ValidInteger(i)
             | Op::Byte(i)
@@ -163,9 +198,70 @@ impl Op<'_> {
             | Op::Truth(i, _)
             | Op::Register(i)
             | Op::Destination(i)
-            | Op::Table(_, i) => [Some(i), None],
+            | Op::Table(_, i)
+            | Op::Element(_, i) => visit(*i),
+            Op::Decrypt(record) | Op::Measure(record) => {
+                record.iter().for_each(|part| part.inputs(&mut visit));
+            }
+            Op::Compute(_, arguments) => {
+                for argument in arguments {
+                    match argument {
+                        Argument::Program => {}
+                        Argument::Number(i) | Argument::Text(i) => visit(*i),
+                    }
+                }
+            }
         }
     }
+}
+
+impl Part {
+    fn inputs(&self, mut visit: impl FnMut(Id)) {
+        match self {
+            Self::Number(i) => visit(*i),
+            Self::Numbers(ids) => ids.iter().copied().for_each(visit),
+        }
+    }
+}
+
+/// What `read` returns for `record`, whose numbers are among `values`.
+fn unpack<'a, T>(
+    invocation: &Invocation<'_, 'a>,
+    record: &[Part],
+    values: &[f64],
+    read: impl FnOnce(&StringDecoder, &Run<'a, '_>, &Value<'a>) -> Option<T>,
+) -> Option<T> {
+    let number = |i: &Id| Value::Number(values[*i]);
+    let mut fields = vec![Value::Program];
+    fields.extend(record.iter().map(|part| match part {
+        Part::Number(i) => number(i),
+        Part::Numbers(ids) => Value::array(ids.iter().map(number).collect()),
+    }));
+    let decoder = invocation.session.string_decoder.as_ref()?;
+    let run = Run::new(invocation.session, invocation.program, Vec::new(), None);
+    read(decoder, &run, &Value::array(fields))
+}
+
+/// The number `function` returns for `arguments`, if it does nothing else.
+fn compute<'a>(
+    invocation: &Invocation<'_, 'a>,
+    function: &'a Function<'a>,
+    arguments: Vec<Value<'a>>,
+) -> Option<f64> {
+    let mut run = Run::new(
+        invocation.session,
+        invocation.program,
+        Vec::new(),
+        Some(Copies::default()),
+    );
+    let callable = Callable::Script {
+        name: None,
+        function,
+        scope: None,
+    };
+    let returned = run.invoke(&callable, Value::Undefined, arguments).ok()?;
+    let plain = run.effects.is_empty() && run.branches.decided == 0;
+    returned.number().filter(|_| plain)
 }
 
 impl Expr {
@@ -192,18 +288,33 @@ impl Expr {
     }
 }
 
-impl Trace<'_> {
-    fn string(&self, id: Id) -> Option<Ref<'_, JsString>> {
-        let Op::Table(table, index) = &self.ops[id - 2] else {
-            return None;
-        };
-        Ref::filter_map(table.borrow(), |entries| {
-            match entries.get(self.values[*index] as usize)? {
-                Value::String(text) => Some(text),
+impl<'a> Trace<'a> {
+    fn text(&self, id: Id) -> Option<JsString> {
+        match &self.ops[id - 2] {
+            Op::Table(table, index) => match table.borrow().get(self.values[*index] as usize)? {
+                Value::String(text) => Some(text.clone()),
                 _ => None,
-            }
-        })
-        .ok()
+            },
+            Op::Decrypt(_) => self.texts.get(&id).cloned(),
+            _ => None,
+        }
+    }
+
+    /// The result of [`Op::Compute`].
+    fn computed(
+        &self,
+        function: &'a Function<'a>,
+        arguments: &[Argument],
+        invocation: &Invocation<'_, 'a>,
+    ) -> Option<f64> {
+        let arguments = arguments.iter().map(|argument| {
+            Some(match argument {
+                Argument::Program => Value::Program,
+                Argument::Number(i) => Value::Number(self.values[*i]),
+                Argument::Text(i) => Value::String(self.text(*i)?),
+            })
+        });
+        compute(invocation, function, arguments.collect::<Option<_>>()?)
     }
 
     /// Arithmetic on constants and dead intermediates need no replay. Evaluate
@@ -216,9 +327,7 @@ impl Trace<'_> {
         for (n, op) in self.ops.iter().enumerate() {
             let i = n + 2;
             let mut inputs = 0usize;
-            for input in op.inputs().into_iter().flatten() {
-                inputs = inputs.saturating_add(cost[input]);
-            }
+            op.inputs(|input| inputs = inputs.saturating_add(cost[input]));
             // Pure operations and branch decisions on constants never change.
             if inputs == 0
                 && matches!(
@@ -246,10 +355,11 @@ impl Trace<'_> {
                             v.roots(&mut roots)
                         }
                     }
-                    Action::Record(id, nums, key) => {
+                    Action::Record(id, record) => {
                         roots.push(*id);
-                        roots.extend(nums);
-                        roots.extend(key);
+                        for part in record {
+                            part.inputs(|input| roots.push(input));
+                        }
                     }
                     Action::SetCell(id, e) | Action::Set(id, e) => {
                         roots.push(*id);
@@ -274,19 +384,22 @@ impl Trace<'_> {
                     self.order.push(i);
                 } else {
                     stack.push((i, true));
-                    for dep in self.ops[i - 2].inputs().into_iter().flatten() {
-                        stack.push((dep, false))
-                    }
+                    self.ops[i - 2].inputs(|input| stack.push((input, false)));
                 }
             }
         }
     }
 
-    fn run(&mut self, invocation: &Invocation<'_, '_>) -> Option<Vec<Path>> {
-        let v = &mut self.values;
-        v[0] = invocation.pc as f64;
-        v[1] = invocation.key as f64;
-        for &i in &self.order {
+    fn run(&mut self, invocation: &Invocation<'_, 'a>) -> Option<Vec<Path>> {
+        self.values[0] = invocation.pc as f64;
+        self.values[1] = invocation.key as f64;
+        for n in 0..self.order.len() {
+            let i = self.order[n];
+            if let Op::Compute(function, arguments) = &self.ops[i - 2] {
+                self.values[i] = self.computed(function, arguments, invocation)?;
+                continue;
+            }
+            let v = &mut self.values;
             v[i] = match self.ops[i - 2] {
                 Op::Tag(a, x) if js::int32(v[a]) != x => return None,
                 Op::Test(op, a, b, expected) if js::compare(op, v[a], v[b])? != expected => {
@@ -324,12 +437,26 @@ impl Trace<'_> {
                     }
                     0.0
                 }
+                Op::Element(ref table, index) => {
+                    let table = table.borrow();
+                    table.get(convert::index(v[index])?)?.number()?
+                }
+                Op::Decrypt(ref record) => {
+                    let text = unpack(invocation, record, v, StringDecoder::decrypt)?;
+                    let Value::String(text) = text else {
+                        return None;
+                    };
+                    self.texts.insert(i, text);
+                    0.0
+                }
+                Op::Measure(ref record) => unpack(invocation, record, v, StringDecoder::measure)?,
+                Op::Compute(..) => unreachable!("computed above"),
             };
         }
         self.materialize(invocation)
     }
 
-    fn materialize(&self, invocation: &Invocation<'_, '_>) -> Option<Vec<Path>> {
+    fn materialize(&self, invocation: &Invocation<'_, 'a>) -> Option<Vec<Path>> {
         let mut paths = Vec::with_capacity(self.paths.len());
         for p in &self.paths {
             let exit = match p.exit {
@@ -347,15 +474,9 @@ impl Trace<'_> {
                         key: Box::new(values[1].term(self)?),
                         value: Box::new(values[2].term(self)?),
                     },
-                    Action::Record(id, nums, key) => {
-                        let number = |i: &Id| Value::Number(self.values[*i]);
-                        let mut record = vec![Value::Program];
-                        record.extend(nums.iter().map(number));
-                        record.push(Value::array(key.iter().map(number).collect()));
-                        let decoder = invocation.session.string_decoder.as_ref()?;
-                        let run =
-                            Run::new(invocation.session, invocation.program, Vec::new(), None);
-                        let text = decoder.decrypt(&run, &Value::array(record))?;
+                    Action::Record(id, record) => {
+                        let values = &self.values;
+                        let text = unpack(invocation, record, values, StringDecoder::decrypt)?;
                         Effect::Set(self.values[*id] as u8, text.expr())
                     }
                     Action::SetCell(i, e) => {
@@ -419,6 +540,7 @@ impl<'a> Traces<'a> {
 mod tests {
     use super::*;
     use crate::js::ast::ParsedScript;
+    use crate::vm::extract::Handler;
     use crate::vm::session::{Layout, Session};
 
     #[test]
@@ -426,8 +548,8 @@ mod tests {
         let parsed = ParsedScript::parse(
             "test",
             "function f(m) {
-                var n = m.bytes[m.r.i];
-                if ((n ^ m.r.l) < 16) return;
+                var n = m.bytes[m.r.v];
+                if ((n ^ m.r.A) < 16) return;
             }",
         )
         .expect("test script must parse");
@@ -447,7 +569,7 @@ mod tests {
             program: &[1, 6, 20],
             pc: 0,
             key: 2,
-            handler: session.declared("f"),
+            handler: Handler::Function(session.declared("f")),
             fields: &fields,
             decrypted: &Default::default(),
             known: &[],

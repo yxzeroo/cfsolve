@@ -135,7 +135,8 @@ fn rebuilds_the_render_stack_of_a_capture() {
         .map(|(_, ray)| ray.into_owned())
         .expect("the orchestrator URL names the ray");
     let javascript = challenge.javascript(&read("orchestrator.js"));
-    let (deobfuscated, cases) = call_stack::deobfuscate_with_cases(javascript.clone()).unwrap();
+    let (deobfuscated, original_calls) =
+        call_stack::deobfuscate_with_calls(javascript.clone()).unwrap();
     let source = Source::try_new(&deobfuscated.text).unwrap();
     let text =
         codec::decode_response(read("orchestrator-response.txt").trim().as_bytes(), &ray).unwrap();
@@ -152,7 +153,7 @@ fn rebuilds_the_render_stack_of_a_capture() {
         &loader_url,
         &challenge,
         &javascript,
-        &cases,
+        &original_calls,
         &widget,
         engine,
     )

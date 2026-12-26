@@ -236,6 +236,11 @@ impl Default for Client {
     }
 }
 
+/// Marks a request, as an extension, that only opens a connection to its server for later requests
+/// to use. It is never sent, and fails as canceled once the connection is open. (cfsolve patch)
+#[derive(Clone, Copy, Debug)]
+pub struct ConnectOnly;
+
 impl Client {
     /// Constructs a new [`Client`].
     ///

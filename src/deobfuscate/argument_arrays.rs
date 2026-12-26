@@ -26,7 +26,7 @@ pub(super) fn run<'a>(program: &mut Program<'a>, analysis: &mut Analysis<'a>) ->
     packed.visit_program(program);
     let mut arrays = packed.arrays;
     arrays.retain(|&id, _| {
-        analysis.bindings.is_written_once(&id) && properties.only_indexed(id, analysis)
+        analysis.bindings().is_written_once(&id) && properties.only_indexed(id, analysis)
     });
     if arrays.is_empty() {
         return false;
@@ -54,7 +54,7 @@ impl<'a> Packed<'_, 'a> {
             Expression::Identifier(identifier) => self
                 .analysis
                 .id(identifier)
-                .is_some_and(|id| self.analysis.bindings.is_never_written(&id)),
+                .is_some_and(|id| self.analysis.bindings().is_never_written(&id)),
             element => element.is_literal(),
         };
         fixed.then(|| element.clone_in_with_semantic_ids(self.analysis.allocator()))

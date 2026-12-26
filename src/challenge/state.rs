@@ -23,6 +23,7 @@ use crate::challenge::tally::{self, CounterEvents, Tally};
 use crate::challenge::{expression, source};
 use crate::js::ast::{self, Binding, Script};
 use crate::js::{JsObject, JsValue, Options, Payload, json};
+use crate::performance_clock::PerformanceClock;
 use crate::resource_timing::LoadTiming;
 
 /// Script state reported in the first payload.
@@ -84,14 +85,18 @@ impl PostLog {
         options.insert(self.counter.clone(), json!(0));
     }
 
-    /// Appends `post` to the log in `options`. Times are relative to `origin_ms`, the document
-    /// navigation time in milliseconds since the Unix epoch.
+    /// Appends `post` to the log in `options`, timed by the document's `clock`. The script reads it
+    /// just before it sends the POST, and once it handles the response.
     pub(crate) fn record(
         &self,
         options: &mut Options,
         post: &LoadTiming,
-        origin_ms: i64,
+        clock: &PerformanceClock,
     ) -> Result<()> {
+        const SENDING_US: i64 = 180;
+        const HANDLING_US: i64 = 1_900;
+        let started_us = post.started_ms * 1000 + (post.started_sub_ms * 1000.0) as i64;
+        let answered_us = started_us + (post.duration_ms * 1000.0) as i64;
         let count = options
             .get(&self.counter)
             .and_then(JsValue::as_i64)
@@ -103,13 +108,13 @@ impl PostLog {
             let value = match logged {
                 Logged::Url => json!(post.url),
                 Logged::Count => json!(count),
-                Logged::Sent => json!((post.started_ms - origin_ms) as f64),
+                Logged::Sent => json!(clock.at_epoch_us(started_us - SENDING_US)),
             };
             entry.insert(field.clone(), value);
         }
         entry.insert(
             self.answered.clone(),
-            json!(post.ended_ms() - origin_ms as f64),
+            json!(clock.at_epoch_us(answered_us + HANDLING_US)),
         );
         options
             .get_mut(&self.option)
@@ -160,6 +165,26 @@ pub struct Intervals {
     pub send: i64,
 }
 
+impl Intervals {
+    /// These intervals for a payload that is ready `elapsed_ms` after the parameter merge. If that
+    /// is later than usual, building it took longer.
+    #[must_use]
+    pub(crate) fn lasting(&self, elapsed_ms: i64) -> Self {
+        let late = (elapsed_ms - self.sent_after()).max(0);
+        Self {
+            collect: self.collect + late,
+            send: self.send + late,
+            ..self.clone()
+        }
+    }
+
+    /// When the payload is sent, in milliseconds after the parameter merge.
+    #[must_use]
+    pub(crate) fn sent_after(&self) -> i64 {
+        self.handoff + 1 + self.send
+    }
+}
+
 /// Widens an unsigned duration for clock arithmetic.
 fn unsigned<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
     u32::deserialize(deserializer).map(i64::from)
@@ -198,20 +223,22 @@ impl ScriptState {
             collected.into_iter().map(|(_, key)| key),
             "collected resource timing option",
         )?;
+        let makers = tally::tally_makers(script);
         let tallies = script.in_declared_functions(|function| {
-            tally::published_tally(script, function.body.as_ref()?)
+            tally::published_tally(script, function.body.as_ref()?, &makers)
         });
         let counters = candidates::at_most_one_distinct(tallies, "interaction tally")?;
-        let timing = match collected {
-            Some(option) => {
-                let reductions = script.in_declared_functions(|function| {
-                    reduced_timing::reduction(script, function.body.as_ref()?)
-                });
-                candidates::at_most_one_distinct(reductions, "resource timing reducer")?
-                    .map(|fields| ResourceTiming { option, fields })
-            }
-            None => None,
-        };
+        let reductions = script.in_declared_functions(|function| {
+            let body = function.body.as_ref()?;
+            let fields = reduced_timing::reduction(script, body)?;
+            Some((reduced_timing::list(script, body), fields))
+        });
+        let timing = candidates::at_most_one_distinct(reductions, "resource timing reducer")?
+            .and_then(|(listed, fields)| {
+                // Later builds name the option in the reducer itself.
+                let option = collected.or(listed)?;
+                Some(ResourceTiming { option, fields })
+            });
         let counter_events = counters
             .as_ref()
             .map(|tally| CounterEvents::recover(script, tally));
@@ -726,6 +753,7 @@ mod tests {
     use super::*;
     use crate::challenge::payload;
     use crate::js::Window;
+    use crate::performance_clock::Resolution;
 
     #[test]
     fn rejects_senders_that_disagree_about_the_elapsed_field() {
@@ -749,7 +777,7 @@ mod tests {
         assert_eq!(script.forwarded, ["f"]);
     }
 
-    /// Checks timestamp assignment with the tracked profile's 7 ms between startup timestamps.
+    /// Checks timestamp assignment with the tracked iOS Safari profile's 7 ms between startup timestamps.
     /// Assigned timestamps keep their first value.
     #[test]
     fn places_marks_so_every_reported_difference_matches_its_interval() {
@@ -764,12 +792,13 @@ mod tests {
             later: later.into(),
             earlier: earlier.into(),
         });
-        let intervals = &crate::browser::Browser::safari().page.intervals;
+        let intervals = &crate::browser::safari_section::<Intervals>("/intervals");
         let at = script.timestamps(&differences, Some("merged"), 0, intervals);
         assert_eq!(JsValue::from(at).to_string(), r#"{"merged":0,"a":1,"b":8}"#);
     }
 
-    /// Builds from 2026-10-27 onward log each POST and include the log in every payload.
+    /// Builds from 2026-10-27 onward log each POST and include the log in every payload. The script
+    /// logs a POST shortly before the request starts, and its answer shortly after the last byte.
     #[test]
     fn recovers_the_senders_post_log() {
         let source = r#"
@@ -801,11 +830,16 @@ mod tests {
             receiving_ms: 0.0,
             body_bytes: 1,
         };
-        log.record(&mut options, &post, 1_000).unwrap();
-        assert_eq!(
-            options.get("log"),
-            Some(&json!([{"u": "https://example.com/fo", "c": 1, "s": 100.0, "a": 350.0}]))
-        );
+        let clock = PerformanceClock::from_epoch_origin(1_000, Resolution::WebKitFine);
+        log.record(&mut options, &post, &clock).unwrap();
+        let entry = options.get("log").and_then(|log| log.get(0)).unwrap();
+        assert_eq!(entry.get("u"), Some(&json!("https://example.com/fo")));
+        assert_eq!(entry.get("c"), Some(&json!(1)));
+        // The clock moves in steps of 20 microseconds.
+        for (field, expected) in [("s", 99.82), ("a", 351.9)] {
+            let logged = entry.get(field).and_then(JsValue::as_f64).unwrap();
+            assert!((logged - expected).abs() < 0.021, "{field}: {logged}");
+        }
         assert_eq!(options.get("n"), Some(&json!(1)));
     }
 

@@ -111,6 +111,49 @@ impl LoadTiming {
         self.started_ms as f64 + self.duration_ms
     }
 
+    /// This load as if its last byte came at `epoch_ms`, if that is later.
+    ///
+    /// The scripts here take longer to read than a browser takes to run them. What follows a load
+    /// is timed from when its script was ready, so the difference counts as a slower download.
+    #[must_use]
+    pub(crate) fn finishing_at(&self, epoch_ms: i64) -> Self {
+        let late = (epoch_ms as f64 - self.ended_ms()).max(0.0);
+        Self {
+            duration_ms: self.duration_ms + late,
+            receiving_ms: self.receiving_ms + late,
+            ..self.clone()
+        }
+    }
+
+    /// This load as if it had started at `epoch_ms`, if that is later. The page could not start a
+    /// load that was made ahead of it before then.
+    #[must_use]
+    pub(crate) fn starting_at(&self, epoch_ms: f64) -> Self {
+        /// How long a browser takes to read a script it already has.
+        const READY_MS: f64 = 2.0;
+        let started_ms = self.started_ms as f64 + self.started_sub_ms;
+        let early = epoch_ms - started_ms;
+        if early <= 0.0 {
+            return self.clone();
+        }
+        Self {
+            started_ms: epoch_ms.floor() as i64,
+            started_sub_ms: epoch_ms.fract(),
+            duration_ms: (self.duration_ms - early).max(READY_MS),
+            ..self.clone()
+        }
+    }
+
+    /// This load as if it had started at `epoch_ms`, taking as long.
+    #[must_use]
+    pub(crate) fn moved_to(&self, epoch_ms: i64) -> Self {
+        Self {
+            started_ms: epoch_ms,
+            started_sub_ms: 0.0,
+            ..self.clone()
+        }
+    }
+
     /// Returns timing for this load using its measured phases.
     #[must_use]
     pub(crate) fn measurement(&self) -> ResourceMeasurement {
@@ -199,7 +242,8 @@ impl Timeline {
     #[must_use]
     pub(crate) fn navigation(&self, document: &LoadTiming) -> Reported {
         let navigation = self.reporting.navigation;
-        let fetched = document.duration_ms;
+        // The phases are shares of the measured fetch, without a later end.
+        let fetched = document.duration_ms - document.receiving_ms;
         let response_start = fetched * (1.0 - navigation.phases.response);
         let request_start = response_start - fetched * navigation.phases.request;
         Reported {
@@ -207,8 +251,8 @@ impl Timeline {
             start: 0.0,
             request_start: self.at(request_start),
             response_start: self.at(response_start),
-            response_end: self.at(fetched),
-            duration: self.at(fetched + navigation.load_ms),
+            response_end: self.at(document.duration_ms),
+            duration: self.at(document.duration_ms + navigation.load_ms),
             transfer_size: document.body_bytes + ASSUMED_HEADER_BYTES,
             body_size: document.body_bytes,
         }

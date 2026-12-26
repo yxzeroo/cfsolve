@@ -12,7 +12,7 @@ use super::plan::{self, Routine};
 use super::run::{CallScope, Evaluation, Frame, RecordKey, RecordPart, Run, Stop};
 use crate::js::ast::Binding;
 use crate::profiling;
-use crate::vm::output::Term;
+use crate::vm::output::{Constant, Term};
 use crate::vm::value::{Callable, Env, Scope, Value};
 use crate::vm::{HashMap, extract};
 
@@ -86,6 +86,11 @@ impl<'ast> Run<'ast, '_> {
         let Some((_, name)) = path.rsplit_once(".prototype.") else {
             return Ok(None);
         };
+        // A path below a method, such as `Function.prototype.bind.bind`, names a method of that
+        // function rather than one the receiver has.
+        if name.contains('.') {
+            return Ok(None);
+        }
         if matches!(this, Value::Undefined | Value::Null | Value::Namespace(_)) {
             return Ok(None);
         }
@@ -114,11 +119,11 @@ impl<'ast> Run<'ast, '_> {
     ) -> Evaluation<'ast, Value<'ast>> {
         if let Callable::Script { function, .. } = callable
             && let Some(&intrinsic) = self.session.intrinsics.get(&intrinsic::address(function))
-            && let Some(value) = intrinsic.call(self, &arguments)
+            && let Some(value) = intrinsic.call(self, function, &arguments)
         {
             arguments.clear();
             self.spare.arguments.push(arguments);
-            return Ok(value);
+            return value;
         }
         match callable {
             // Evaluate helpers with symbolic arguments when their control flow can be followed,
@@ -194,7 +199,19 @@ impl<'ast> Run<'ast, '_> {
                 let this = arguments.next().unwrap_or(Value::Undefined);
                 let list = match arguments.next() {
                     Some(Value::Array(list)) => list.borrow().clone(),
+                    Some(Value::View(view)) => (0..view.len())
+                        .filter_map(|index| view.get(index).map(Value::Number))
+                        .collect(),
                     None | Some(Value::Undefined | Value::Null) => Vec::new(),
+                    // A list from a register, such as `arguments`.
+                    Some(list) if list.is_symbolic() => {
+                        let method = Term::Const(Constant::String("apply".into()));
+                        return Ok(self.temp(Term::Call {
+                            callee: Box::new(Term::Get(Box::new(target.expr()), Box::new(method))),
+                            this: None,
+                            arguments: vec![this.expr(), list.expr()],
+                        }));
+                    }
                     Some(list) => {
                         return Err(Stop::unsupported(&format!("apply over {}", list.expr())));
                     }
@@ -264,12 +281,14 @@ impl<'ast> Run<'ast, '_> {
             .session
             .record_decoder
             .is_some_and(|decoder| ptr::eq(decoder, function))
-            && let Some(decrypted) = self.decrypted
             && let [record] = &arguments[..]
             && let Some(key) = record_key(record)
         {
-            if let Some(text) = decrypted.borrow().get(&key) {
-                return Ok(text.clone());
+            let cached = self
+                .decrypted
+                .and_then(|decrypted| decrypted.borrow().get(&key).cloned());
+            if let Some(text) = cached {
+                return Ok(text);
             }
             let native = self
                 .session
@@ -281,7 +300,10 @@ impl<'ast> Run<'ast, '_> {
                 None => self.interpret(function, scope, this, arguments)?,
             };
             // A run that thawed a shared object may have computed the text differently.
-            if matches!(text, Value::String(_)) && !self.thawed {
+            if matches!(text, Value::String(_))
+                && !self.thawed
+                && let Some(decrypted) = self.decrypted
+            {
                 decrypted.borrow_mut().insert(key, text.clone());
             }
             return Ok(text);

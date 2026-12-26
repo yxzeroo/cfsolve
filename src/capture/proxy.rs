@@ -13,6 +13,7 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
+use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -30,12 +31,11 @@ use url::Url;
 use super::ca::CertificateAuthority;
 use super::head;
 use super::rsa::{self, ProxyKey};
-use super::sessions::{self, Iframe, Post, Sessions};
+use super::sessions::{self, Iframe, Post, ScriptPage, Sessions};
 use super::traffic::{Connection, Traffic};
 use super::upstream::{self, Stream, UpstreamProxy};
 use crate::http::{self, BrowserClient, Proxied};
-use crate::js::ast::ParsedScript;
-use crate::{challenge, deobfuscate};
+use crate::{challenge, deep_stack, deobfuscate};
 
 const ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
 
@@ -74,6 +74,8 @@ pub struct CaptureProxy {
     ca: Arc<CertificateAuthority>,
     sessions: Arc<Sessions>,
     traffic: Mutex<Traffic>,
+    /// The challenge pages served, whose scripts have sessions.
+    pages: Mutex<Vec<String>>,
 }
 
 impl CaptureProxy {
@@ -95,6 +97,7 @@ impl CaptureProxy {
             ca,
             sessions: Arc::new(Sessions::new(ProxyKey::generate()?)),
             traffic: Mutex::default(),
+            pages: Mutex::default(),
         })
     }
 
@@ -102,10 +105,9 @@ impl CaptureProxy {
         self.traffic.lock().expect("the traffic log lock")
     }
 
-    /// Listens until Ctrl-C or SIGTERM, then waits for extraction and writes session and
-    /// traffic logs. A second stop request skips the wait. When Windows closes the console, the
-    /// proxy skips the wait and writes the logs at once, because Windows ends the process a few
-    /// seconds later.
+    /// Listens until Ctrl-C or SIGTERM, then writes session and traffic logs and reads the
+    /// payloads into them. A second stop request skips the reading, as does closing the console,
+    /// because Windows then ends the process a few seconds later.
     pub async fn run(self) -> Result<()> {
         let proxy = Arc::new(self);
         let listener = TcpListener::bind(proxy.config.listen)
@@ -129,20 +131,30 @@ impl CaptureProxy {
                 stop = &mut shutdown => break stop,
             }
         };
-        if stop == Stop::Asked {
-            eprintln!("shutting down; finishing the session extractions (Ctrl-C again to skip)");
-            tokio::select! {
-                () = proxy.sessions.finish_extractions() => {}
-                _ = shutdown_requested() => eprintln!("skipped the unfinished extractions"),
-            }
-        } else {
-            eprintln!("the console is closing; skipped the unfinished extractions");
-        }
         eprintln!("writing the session logs");
-        proxy.sessions.write_all(&proxy.config.out_dir);
+        let written = proxy.sessions.write_all(&proxy.config.out_dir);
         match proxy.traffic().write(&proxy.config.out_dir) {
             Ok(path) => eprintln!("traffic: {}", path.display()),
             Err(error) => eprintln!("traffic: writing the log failed: {error:#}"),
+        }
+        if stop != Stop::Asked {
+            eprintln!("the console is closing; read the payloads with the reread_capture example");
+            return Ok(());
+        }
+        eprintln!("reading the payloads (Ctrl-C again to skip)");
+        for dir in written {
+            let name = dir.display().to_string();
+            let read = deep_stack::run("payloads", move || sessions::read_payloads(&dir, &dir));
+            tokio::select! {
+                read = read => match read.flatten() {
+                    Ok(count) => eprintln!("{name}: {count} payloads"),
+                    Err(error) => eprintln!("{name}: {error:#}"),
+                },
+                _ = shutdown_requested() => {
+                    eprintln!("skipped the remaining payloads");
+                    break;
+                }
+            }
         }
         Ok(())
     }
@@ -331,36 +343,59 @@ impl CaptureProxy {
             .context("reading the request body")?
             .to_bytes();
         if self.is_challenge_post(&parts.method, url) {
-            return self.post_challenge(url, headers, body).await;
+            return self.post_challenge(logged, url, headers, body).await;
         }
         let method = parts.method;
         let mut upstream = self
             .client
             .proxy_fetch(method.clone(), url, headers, body)
             .await?;
-        if let Some(kind) = kept(&method, url, &self.config.challenge_host, &upstream.headers) {
-            self.traffic().keep(logged, kind, decoded_body(&upstream));
+        let kind = kept(&method, url, &self.config.challenge_host, &upstream.headers);
+        if let Some(kind) = kind {
+            let body = decoded_body(&upstream);
+            if kind == CHALLENGE_PAGE {
+                let page = String::from_utf8_lossy(&body).into_owned();
+                self.pages.lock().expect("the page list lock").push(page);
+            }
+            self.traffic().keep(logged, kind, body);
         }
         let content_type = header_value(&upstream.headers, header::CONTENT_TYPE);
         let html = content_type.to_ascii_lowercase().contains("html");
-        if method == Method::GET
-            && html
-            && let Some(rewritten) = self.rewrite_iframe(url, &upstream)
-        {
+        let rewritten = if kind == Some(ORCHESTRATOR) {
+            self.script_page(url)
+                .and_then(|page| self.rewrite(url, &upstream, Some(page)))
+        } else if method == Method::GET && html {
+            self.rewrite(url, &upstream, None)
+        } else {
+            None
+        };
+        if let Some(rewritten) = rewritten {
             upstream.body = Bytes::from(rewritten);
         }
         Ok(passthrough(upstream))
     }
 
-    /// Checks for a challenge-platform `/fo/` POST on the challenge host. Requests to site
-    /// paths pass through unchanged, including orchestrator POSTs: those use a script whose
-    /// modulus the proxy has not replaced.
+    /// Checks for a challenge-platform `/fo/` POST on the challenge host, or on a site whose
+    /// challenge page's script the proxy rewrote.
     fn is_challenge_post(&self, method: &Method, url: &str) -> bool {
         *method == Method::POST
             && Url::parse(url).is_ok_and(|url| {
-                url.host_str() == Some(self.config.challenge_host.as_str())
-                    && challenge::is_post_path(url.path())
+                challenge::is_post_path(url.path())
+                    && (url.host_str() == Some(self.config.challenge_host.as_str())
+                        || self.sessions.is_bound(&url))
             })
+    }
+
+    /// The served challenge page that loads its script from `url`.
+    fn script_page(&self, url: &str) -> Option<ScriptPage> {
+        let url = Url::parse(url).ok()?;
+        let (_, ray) = url.query_pairs().find(|(name, _)| name == "ray")?;
+        let pages = self.pages.lock().expect("the page list lock");
+        let html = pages.iter().rfind(|html| html.contains(&*ray))?.clone();
+        Some(ScriptPage {
+            html,
+            ray: ray.into_owned(),
+        })
     }
 
     /// Unwraps a challenge POST's seed, rewraps it with the real modulus, and logs the payload.
@@ -368,6 +403,7 @@ impl CaptureProxy {
     /// unchanged and excludes that session from stored answers.
     async fn post_challenge(
         &self,
+        logged: usize,
         url: &str,
         mut headers: HeaderMap,
         body: Bytes,
@@ -376,17 +412,13 @@ impl CaptureProxy {
         let Some(session) = self.sessions.bind(&parsed) else {
             return self.forward(url, headers, body).await;
         };
-        let Ok(encrypted) = std::str::from_utf8(&body) else {
-            self.sessions.lock()[session].poison("the POST body is not UTF-8");
-            return self.forward(url, headers, body).await;
-        };
         let mut post = Post {
             url: url.to_owned(),
             cf_chl: header_value(&headers, "cf-chl"),
-            encrypted_body: encrypted.to_owned(),
+            encrypted_body: STANDARD.encode(&body),
             ..Post::default()
         };
-        let rewrapped = match self.sessions.rewrap(session, encrypted) {
+        let rewrapped = match self.sessions.rewrap(session, &body) {
             Ok(rewrapped) => rewrapped,
             Err(error) => {
                 let error = format!("re-wrap failed: {error:#}");
@@ -402,13 +434,25 @@ impl CaptureProxy {
         post.seed = Some(hex(&rewrapped.seed));
         post.padding = Some(rewrapped.padding);
         headers.insert(header::CONTENT_LENGTH, rewrapped.body.len().into());
-        let upstream = self
+        let forwarded = self
             .client
             .proxy_fetch(Method::POST, url, headers, Bytes::from(rewrapped.body))
             .await
-            .context("forwarding the re-wrapped POST")
-            .inspect_err(|error| self.sessions.lock()[session].poison(&format!("{error:#}")))?;
-        post.response_body = String::from_utf8_lossy(&decoded_body(&upstream)).into_owned();
+            .context("forwarding the re-wrapped POST");
+        let upstream = match forwarded {
+            Ok(upstream) => upstream,
+            Err(error) => {
+                post.error = Some(format!("{error:#}"));
+                self.sessions.lock()[session].record(post);
+                return Err(error);
+            }
+        };
+        let answer = decoded_body(&upstream);
+        post.response_body = String::from_utf8_lossy(&answer).into_owned();
+        let host = &self.config.challenge_host;
+        if let Some(kind) = kept(&Method::POST, url, host, &upstream.headers) {
+            self.traffic().keep(logged, kind, answer);
+        }
         post.decoded_program = decode_program(&parsed, &post.response_body);
         if post.decoded_program.is_none() {
             eprintln!("{url}: the POST response did not decode; forwarding anyway");
@@ -425,26 +469,28 @@ impl CaptureProxy {
         Ok(passthrough(upstream))
     }
 
-    /// Replaces the modulus in an iframe response and opens its session. Returns `None` for
-    /// bodies that cannot be rewritten; those pass through unchanged.
-    fn rewrite_iframe(&self, url: &str, upstream: &Proxied) -> Option<Vec<u8>> {
+    /// Replaces the modulus in an iframe, or in the script of the challenge page `page`, and opens
+    /// its session. Returns `None` for bodies that cannot be rewritten; those pass through
+    /// unchanged.
+    fn rewrite(&self, url: &str, upstream: &Proxied, page: Option<ScriptPage>) -> Option<Vec<u8>> {
         let encoding = header_value(&upstream.headers, header::CONTENT_ENCODING);
         let html = String::from_utf8(http::decode_body(&upstream.body, &encoding).ok()?).ok()?;
-        let scanned = challenge::inline_javascript(&html).and_then(|javascript| {
-            let parsed = ParsedScript::parse("iframe.js", &javascript)?;
+        let javascript = match page {
+            Some(_) => Ok(html.clone()),
+            None => challenge::inline_javascript(&html),
+        };
+        let scanned = javascript.and_then(|javascript| {
             let strings = deobfuscate::inline_strings(&javascript)?;
-            let alphabet = sessions::scan_alphabet(parsed.script().program, &strings)?;
-            let swapped = rsa::swap_modulus(&html, &strings, &self.sessions.proxy_key.modulus)?;
-            anyhow::Ok((alphabet, swapped))
+            rsa::swap_modulus(&html, &strings, &self.sessions.proxy_key.modulus)
         });
-        let (alphabet, (rewritten, real_modulus)) = scanned
-            .inspect_err(|error| eprintln!("{url}: forwarding the original iframe: {error:#}"))
+        let (rewritten, real_modulus) = scanned
+            .inspect_err(|error| eprintln!("{url}: forwarding the original: {error:#}"))
             .ok()?;
         let encoded = http::encode_body(rewritten.as_bytes(), &encoding).ok()?;
         let session = self.sessions.open(Iframe {
             url: url.to_owned(),
             real_modulus,
-            scanned_alphabet: alphabet,
+            page,
             upstream_encoded_bytes: upstream.body.len() as u64,
             upstream_decoded_bytes: html.len() as u64,
             observed_encoded_bytes: encoded.len() as u64,
@@ -457,6 +503,11 @@ impl CaptureProxy {
         Some(encoded)
     }
 }
+
+/// The kind of body kept for a challenge page.
+const CHALLENGE_PAGE: &str = "challenge-page.html";
+/// The kind of body kept for a challenge page's script.
+const ORCHESTRATOR: &str = "orchestrator.js";
 
 /// Identifies response bodies needed to reconstruct a challenge page's widget without network
 /// access. Orchestrator programs stay masked with the ray identifier from their URL.
@@ -473,8 +524,8 @@ fn kept(
     let challenged = header_value(headers, "cf-mitigated") == "challenge";
     match *method {
         // A form POST to a challenged site is answered with a challenge page too.
-        _ if challenged => Some("challenge-page.html"),
-        Method::GET if platform && path.contains("/orchestrate/") => Some("orchestrator.js"),
+        _ if challenged => Some(CHALLENGE_PAGE),
+        Method::GET if platform && path.contains("/orchestrate/") => Some(ORCHESTRATOR),
         Method::GET if on_challenge_host && path.ends_with("/api.js") => Some("api.js"),
         Method::POST if !on_challenge_host && challenge::is_post_path(path) => {
             Some("orchestrator-response.txt")
@@ -486,7 +537,7 @@ fn kept(
 /// Why the proxy is stopping.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stop {
-    /// Ctrl-C, or SIGTERM on Unix. The proxy has time to finish its extractions.
+    /// Ctrl-C, SIGTERM on Unix, or Ctrl-Break on Windows. The proxy has time to read payloads.
     Asked,
     /// The console is closing. Windows ends the process about five seconds after it tells the
     /// proxy, so the proxy only has time to write its logs.
@@ -513,8 +564,11 @@ async fn shutdown_requested() -> Stop {
     use tokio::signal::windows;
 
     let mut close = windows::ctrl_close().expect("watching for the console closing");
+    // Unlike Ctrl-C, another program can send Ctrl-Break to a process group of its own.
+    let mut pause = windows::ctrl_break().expect("watching for Ctrl-Break");
     tokio::select! {
         _ = tokio::signal::ctrl_c() => Stop::Asked,
+        _ = pause.recv() => Stop::Asked,
         _ = close.recv() => Stop::ConsoleClosing,
     }
 }
@@ -621,8 +675,6 @@ fn decoded_body(response: &Proxied) -> Vec<u8> {
 
 /// Unmasks the challenge POST response for `url`, if the result is valid base64 text.
 fn decode_program(url: &Url, response_body: &str) -> Option<String> {
-    use base64::Engine;
-
     let ray = challenge::ray(url).ok()?;
     let program = challenge::decode_response(response_body.as_bytes(), ray).ok()?;
     String::from_utf8(program)

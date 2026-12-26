@@ -20,16 +20,13 @@ use crate::capture::{CertificateAuthority, UpstreamProxy, head};
 use crate::challenge::codec::{Codec, KEY_LENGTH, SEED_LENGTH};
 use crate::fingerprint::Transport;
 use crate::http;
-use crate::js::JsObject;
 
-const ALPHABET: &str = "BCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/A";
 const SECRET: [u8; KEY_LENGTH] = *b"0123456789abcdef";
 
-/// Builds a fake iframe with a modulus, an alphabet literal for the fast scan, and the marker
-/// required by `inline_javascript`.
+/// Builds a fake iframe with a modulus and the marker required by `inline_javascript`.
 fn iframe_html(modulus_hex: &str) -> String {
     format!(
-        "<html><body><script>\nvar _cf_chl_opt = {{}};\nvar alphabet = \"{ALPHABET}\";\nvar n = BigInt(\"0x{modulus_hex}\");\n</script></body></html>"
+        "<html><body><script>\nvar _cf_chl_opt = {{}};\nvar n = BigInt(\"0x{modulus_hex}\");\n</script></body></html>"
     )
 }
 
@@ -81,7 +78,7 @@ impl Loopback {
     }
 
     /// Sends `request` over TLS through a CONNECT tunnel to `authority`.
-    async fn tls(&self, authority: &str, request: &str) -> (String, Vec<u8>) {
+    async fn tls(&self, authority: &str, request: impl AsRef<[u8]>) -> (String, Vec<u8>) {
         let mut stream = TcpStream::connect(self.address).await.unwrap();
         let connect = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
         let (head, _) = exchange(&mut stream, &connect).await;
@@ -121,9 +118,9 @@ async fn read_message(stream: &mut (impl AsyncRead + Unpin)) -> (String, Vec<u8>
 
 async fn exchange(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
-    request: &str,
+    request: impl AsRef<[u8]>,
 ) -> (String, Vec<u8>) {
-    stream.write_all(request.as_bytes()).await.unwrap();
+    stream.write_all(request.as_ref()).await.unwrap();
     read_message(stream).await
 }
 
@@ -142,7 +139,7 @@ fn masked_response() -> String {
 
 /// Runs a fake origin. `/iframe` serves HTML, `/iframe-gzip` serves compressed HTML, and POSTs
 /// are recorded and answered with a compressed masked program.
-async fn run_upstream(listener: TcpListener, posts: Arc<Mutex<Vec<String>>>, html: String) {
+async fn run_upstream(listener: TcpListener, posts: Arc<Mutex<Vec<Vec<u8>>>>, html: String) {
     loop {
         let (mut stream, _) = listener.accept().await.unwrap();
         let (head, body) = read_message(&mut stream).await;
@@ -152,7 +149,7 @@ async fn run_upstream(listener: TcpListener, posts: Arc<Mutex<Vec<String>>>, htm
         } else if request.starts_with("GET /iframe") {
             ("identity", html.clone().into_bytes())
         } else if request.starts_with("POST ") {
-            posts.lock().unwrap().push(String::from_utf8(body).unwrap());
+            posts.lock().unwrap().push(body);
             let masked = http::encode_body(masked_response().as_bytes(), "gzip").unwrap();
             ("gzip", masked)
         } else {
@@ -194,19 +191,18 @@ async fn mitm_rewrites_iframes_and_rewraps_posts() {
     // session before the next GET opens another session.
     let mut seed = [42; SEED_LENGTH];
     seed[0] = 2;
-    let payload: JsObject =
-        serde_json::from_value(json!({"1": {"a": [1, 2, {"b": "x"}]}, "counter": 39})).unwrap();
     let encode = |modulus| {
-        let encoder = Codec::try_new(ALPHABET, modulus, SECRET, 2).unwrap();
-        encoder.encode(&payload, seed)
+        let codec = Codec::try_new(modulus, SECRET, 2).unwrap();
+        codec.encode(b"\x01\0\0\0\0\0\0\0 a message", seed)
     };
     let browser_body = encode(proxy_modulus);
     let post_path = "/cdn-cgi/challenge-platform/h/g/fo/sess/RAY123/tok456";
     let post_url = format!("http://{host}{post_path}");
     let post = format!(
-        "POST {post_path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: text/plain;charset=UTF-8\r\ncf-chl: tok456\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{browser_body}",
+        "POST {post_path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/octet-stream\r\ncf-chl: tok456\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         browser_body.len()
     );
+    let post = [post.as_bytes(), &browser_body].concat();
     let (head, response) = loopback.tls(&host, &post).await;
     assert!(head.contains(" 200 "), "{head}");
     assert_eq!(*posts.lock().unwrap(), [encode(real.modulus.clone())]);
@@ -231,11 +227,10 @@ async fn mitm_rewrites_iframes_and_rewraps_posts() {
     );
     let (head, _) = loopback.tls(&host, &plain).await;
     assert!(head.contains(" 200 "), "{head}");
-    assert_eq!(posts.lock().unwrap()[1], "plain");
+    assert_eq!(posts.lock().unwrap()[1], b"plain");
 
     // The session log uses the format expected by `build_profile`, including the decoded
     // response body.
-    proxy.sessions.finish_extractions().await;
     let out = &proxy.config.out_dir;
     proxy.sessions.write_all(out);
     let session = out.join("sessions/session-0000");
@@ -251,8 +246,11 @@ async fn mitm_rewrites_iframes_and_rewraps_posts() {
         capture,
         json!({"iframeHtml": html, "posts": [logged], "payloads": []})
     );
-    let program = &read_json("session.json")["posts"][0]["decodedProgram"];
-    assert_eq!(*program, STANDARD.encode(b"hello-program"));
+    let log = read_json("session.json");
+    let logged = &log["posts"][0];
+    assert_eq!(logged["decodedProgram"], STANDARD.encode(b"hello-program"));
+    assert_eq!(logged["encryptedBody"], STANDARD.encode(&browser_body));
+    assert_eq!(log["complete"], false, "the payloads are not read yet");
     assert_eq!(read_text("original.html"), html);
     assert_eq!(read_text("rewritten.html"), rewritten);
 
@@ -278,7 +276,7 @@ async fn mitm_rewrites_iframes_and_rewraps_posts() {
     let expected = json!({
         "connection": 1, "method": "POST", "url": post_url, "version": "HTTP/1.1",
         "headers": [
-            ["host", host], ["content-type", "text/plain;charset=UTF-8"], ["cf-chl", "tok456"],
+            ["host", host], ["content-type", "application/octet-stream"], ["cf-chl", "tok456"],
             ["content-length", browser_body.len().to_string()], ["connection", "close"],
         ],
         "receivedMs": post["receivedMs"], "answeredMs": post["answeredMs"],

@@ -23,6 +23,7 @@ use oxc::syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator, Upda
 use super::compile::{self, Code};
 use super::semantics;
 use crate::js::ast::{Binding, Script};
+use crate::vm::extract::Handler;
 use crate::vm::value::Value;
 use crate::vm::{HashMap, HashSet, extract};
 
@@ -51,6 +52,37 @@ impl<'ast> Routine<'ast> {
             returns: None,
             address: ptr::from_ref(body).addr(),
         })
+    }
+
+    /// The routine of an arrow function with a block body.
+    pub(crate) fn arrow(arrow: &'ast ArrowFunctionExpression<'ast>) -> Option<Self> {
+        let ArrowFunctionBody::FunctionBody(body) = &arrow.body else {
+            return None;
+        };
+        Some(Self {
+            parameters: &arrow.params,
+            declarations: &[],
+            statements: &body.statements,
+            returns: None,
+            address: ptr::from_ref(&**body).addr(),
+        })
+    }
+
+    pub(crate) fn handler(handler: Handler<'ast>) -> Option<Self> {
+        match handler {
+            Handler::Function(function) => Self::function(function),
+            Handler::Arrow(arrow) => Self::arrow(arrow),
+            Handler::Case {
+                dispatch,
+                statements,
+            } => Some(Self {
+                parameters: &dispatch.params,
+                declarations: &[],
+                statements,
+                returns: None,
+                address: statements.as_ptr().addr(),
+            }),
+        }
     }
 }
 
@@ -123,9 +155,9 @@ impl<'ast> FunctionPlan<'ast> {
             captured: captured(script, routine),
             ..PlanCompiler::new(script)
         };
-        let parameters = extract::parameters(routine.parameters)?;
+        let parameters = extract::defaulted_parameters(routine.parameters)?;
         let mut names = Vec::with_capacity(parameters.len());
-        for parameter in parameters {
+        for &(parameter, _) in &parameters {
             if parameter.name == "arguments" {
                 return None;
             }
@@ -141,7 +173,38 @@ impl<'ast> FunctionPlan<'ast> {
         for statement in routine.statements {
             compiler.visit_statement(statement);
         }
-        let body = compiler.routine(routine);
+        // `var` declarations scope their names to the whole function, which reads `undefined`
+        // from them if it never runs the declaration.
+        let hoisted = Variables::of(routine.statements);
+        let mut body = vec![Statement::Declare(
+            hoisted
+                .into_iter()
+                .map(|symbol| Declaration {
+                    name: compiler.name(Binding::Symbol(symbol)),
+                    init: None,
+                    keeps: true,
+                })
+                .collect(),
+        )];
+        // `if (parameter === undefined) parameter = <default>;`
+        for (name, &(_, default)) in names.iter().zip(&parameters) {
+            let Some(default) = default else { continue };
+            let default = compiler.expression(default);
+            body.push(Statement::If(
+                Expression::Binary(
+                    BinaryOperator::StrictEquality,
+                    Box::new(Expression::Name(*name)),
+                    Box::new(Expression::Constant(Value::Undefined)),
+                ),
+                Box::new(Statement::Expression(Expression::Assign(
+                    Target::Name(*name),
+                    None,
+                    Box::new(default),
+                ))),
+                None,
+            ));
+        }
+        body.extend(compiler.routine(routine));
         if compiler.rejected {
             return None;
         }
@@ -153,6 +216,44 @@ impl<'ast> FunctionPlan<'ast> {
             body,
         })
     }
+}
+
+/// The names `var` statements declare inside other statements of a function's body, outside
+/// nested functions. Declarations directly in the body run before the names are read.
+#[derive(Default)]
+struct Variables {
+    nested: bool,
+    names: Vec<SymbolId>,
+}
+
+impl Variables {
+    fn of(statements: &[Stmt<'_>]) -> Vec<SymbolId> {
+        let mut variables = Self::default();
+        for statement in statements {
+            variables.nested = !matches!(statement, Stmt::VariableDeclaration(_));
+            variables.visit_statement(statement);
+        }
+        variables.names
+    }
+}
+
+impl<'a> Visit<'a> for Variables {
+    fn visit_variable_declaration(&mut self, declaration: &VariableDeclaration<'a>) {
+        if self.nested && declaration.kind == VariableDeclarationKind::Var {
+            for declarator in &declaration.declarations {
+                if let BindingPattern::BindingIdentifier(name) = &declarator.id
+                    && !self.names.contains(&name.symbol_id())
+                {
+                    self.names.push(name.symbol_id());
+                }
+            }
+        }
+        walk::walk_variable_declaration(self, declaration);
+    }
+
+    fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
+    fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+    fn visit_class(&mut self, _: &Class<'a>) {}
 }
 
 pub(super) fn scoped_statement<'ast>(

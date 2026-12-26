@@ -1,9 +1,9 @@
 //! Converts JavaScript numbers to VM operands, rejecting values that would require truncation
 //! or saturation.
 
-/// Maximum allocated array length. Decoded constants are much shorter; larger lengths indicate
+/// Maximum allocated array length, above the size of whole programs. Larger lengths indicate
 /// invalid operands.
-pub(crate) const MAXIMUM_LENGTH: usize = 1 << 16;
+pub(crate) const MAXIMUM_LENGTH: usize = 1 << 20;
 
 /// Converts `number` to an opcode, register index, or dispatch key.
 #[must_use]
